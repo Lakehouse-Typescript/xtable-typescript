@@ -63,8 +63,8 @@ const result = await syncIcebergToDelta('/lake/events');
 console.log(result.status, result.version, result.filesAdded);
 ```
 
-Each sync publishes one complete version. Readers see the table before or after
-it, also when several syncs run at the same time.
+Each sync publishes one complete version, also when several syncs run at the same
+time.
 
 ## What a sync carries over
 

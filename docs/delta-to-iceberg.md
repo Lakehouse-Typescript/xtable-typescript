@@ -12,7 +12,7 @@ const result = await syncDeltaToIceberg('/lake/orders', { formatVersion: 3 });
 | `formatVersion` | `2` or `3`. Defaults to 3 for tables with deletion vectors or variant columns, and to 2 for the others |
 | `historyRetentionMs` | How long earlier snapshots stay readable. Defaults to `delta.deletedFileRetentionDuration`, which is one week unless the table sets it |
 | `dryRun` | Plans the sync, checks every new file and writes nothing |
-| `rebuild` | Makes the Iceberg metadata again from the current Delta version |
+| `rebuild` | Makes the Iceberg table again from the current Delta version. The table is back when the sync finishes |
 | `concurrency` | Files to read at the same time. Defaults to 16 |
 | `signal` | Stops the sync |
 
@@ -47,10 +47,10 @@ Partition columns become identity partitions. Partition times such as
 `2024-01-02 03:04:05` have no time zone, and the sync reads them as UTC and adds
 a warning.
 
-A `date`, `string` or `integer` partition column gives the best results across
-engines. For `double` and `float` partition columns the sync adds a warning,
-because PyIceberg 0.12 rounds doubles there and still shows deleted rows where
-the value is NaN. Spark reads them exactly.
+Partition columns of type `date`, `string`, `integer` and `long` read the same in
+every engine. For `double` and `float` partition columns the sync adds a warning
+that recommends Spark, because PyIceberg 0.12 rounds doubles there and still
+shows deleted rows where the value is NaN.
 
 ## Keep the tables in step
 
