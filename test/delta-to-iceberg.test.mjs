@@ -342,6 +342,20 @@ test('warns about partition times without a time zone', async (context) => {
   assert.deepEqual(warnings, ['1 file with partition times that name no time zone, read here as UTC']);
 });
 
+test('warns about partitions that PyIceberg misreads', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await createTable(folder, deltaSchema({ id: 'long', ratio: 'double' }), {
+    partitionBy: ['ratio'],
+    deletionVectors: true,
+  });
+  await (
+    await table.append([1n, 2n].map((id) => ({ id, ratio: NaN })))
+  ).delete({ where: (row) => row.id === 1n });
+  const { warnings } = await syncDeltaToIceberg(folder);
+  assert.match(warnings.join(), /^Partition column 'ratio' is a double\./);
+  await assertSameRows(folder, mirror(folder), 1);
+});
+
 test('refuses a file that both formats would read differently', async (context) => {
   const folder = await temporaryFolder(context);
   const table = await createTable(folder, deltaSchema({ id: 'long', Name: 'string' }));

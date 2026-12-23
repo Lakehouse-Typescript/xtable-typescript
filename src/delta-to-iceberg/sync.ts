@@ -385,6 +385,13 @@ function fileWarnings({ files, int96 }: PreparedFiles, { partitionFields }: Sche
     ...(local > 0
       ? [`${countOf(local, 'file')} with partition times that name no time zone, read here as UTC`]
       : []),
+    ...partitionFields
+      .filter(({ type }) => type === 'double' || type === 'float')
+      .map(
+        ({ name, type }) =>
+          `Partition column '${name}' is a ${type}. Spark reads it well, and PyIceberg rounds doubles ` +
+          'there and still shows deleted rows where the value is NaN',
+      ),
   ];
 }
 
