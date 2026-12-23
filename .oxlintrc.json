@@ -1,0 +1,30 @@
+{
+  "categories": { "correctness": "error" },
+  "plugins": ["oxc", "typescript", "unicorn", "import"],
+  "rules": {
+    "curly": ["error", "all"],
+    "eslint/no-nested-ternary": "error",
+    "typescript/consistent-type-imports": [
+      "error",
+      { "prefer": "type-imports", "fixStyle": "inline-type-imports", "disallowTypeAnnotations": false }
+    ],
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "prefer-const": ["error", { "destructuring": "all", "ignoreReadBeforeAssign": true }],
+    "import/no-duplicates": "error",
+    "eqeqeq": ["error", "always", { "null": "ignore" }],
+    "unicorn/filename-case": ["error", { "case": "kebabCase" }]
+  },
+  "overrides": [
+    {
+      "files": ["src/**"],
+      "rules": {
+        "max-depth": ["error", 4],
+        "complexity": ["error", 25],
+        "max-lines-per-function": ["error", { "max": 120, "skipBlankLines": true, "skipComments": true }],
+        "max-lines": ["error", { "max": 500, "skipBlankLines": true, "skipComments": true }]
+      }
+    }
+  ],
+  "ignorePatterns": ["node_modules/**", "dist/**"]
+}
