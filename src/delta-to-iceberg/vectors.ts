@@ -36,10 +36,11 @@ async function readFrame(
   label: string,
   signal: AbortSignal | undefined,
 ): Promise<Uint8Array> {
-  const { storageType, pathOrInlineDv, sizeInBytes } = vector;
+  const { storageType, pathOrInlineDv } = vector;
+  const size = Number(vector.sizeInBytes);
   if (storageType === 'i') {
     // Z85 works on groups of four bytes, so the text can hold a few bytes of padding.
-    const bitmap = decodeZ85(pathOrInlineDv).subarray(0, sizeInBytes);
+    const bitmap = decodeZ85(pathOrInlineDv).subarray(0, size);
     checkBitmapMagic(bitmap, label);
     return frameBitmap(bitmap);
   }
@@ -48,7 +49,7 @@ async function readFrame(
   }
   const path = storageType === 'u' ? vectorPath(pathOrInlineDv) : pathOrInlineDv;
   // The offset points at the length, which comes before the bitmap and its checksum.
-  const frame = await source.vectorReader(vector, path, signal)(vector.offset ?? 1, sizeInBytes + 8);
+  const frame = await source.vectorReader(vector, path, signal)(Number(vector.offset ?? 1), size + 8);
   unframeBitmap(frame, label);
   return frame;
 }
@@ -65,7 +66,8 @@ function vectorPath(reference: string): string {
 
 /** Identifies the content of a deletion vector. Files are immutable, so equal keys mean equal rows. */
 export function vectorKey(vector: DeletionVector | null | undefined): string | undefined {
+  // Numbers from a checkpoint are bigints, and numbers from a commit file are not.
   return vector
-    ? JSON.stringify([vector.storageType, vector.pathOrInlineDv, vector.offset ?? null, vector.cardinality])
+    ? [vector.storageType, vector.pathOrInlineDv, vector.offset ?? '', vector.cardinality].join(' ')
     : undefined;
 }
