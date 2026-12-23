@@ -2,7 +2,7 @@ import type { DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { deltaStore } from '../delta-store.js';
 import type { DeltaStore } from '../delta-store.js';
-import { XTableError } from '../errors.js';
+import { XTableError, countOf } from '../errors.js';
 import { icebergStore } from '../iceberg-store.js';
 import type { IcebergStore } from '../iceberg-store.js';
 import { stringifyJson } from '../json.js';
@@ -132,7 +132,7 @@ class IcebergToDeltaSync {
       removed: delta?.files().filter(({ path }) => !live.has(path)) ?? [],
       warnings:
         external > 0
-          ? [`${external} files are outside of ${target.location}, so Delta reads them by absolute path`]
+          ? [`${countOf(external, 'file')} outside of ${target.location}, which Delta reads by absolute path`]
           : [],
     };
   }

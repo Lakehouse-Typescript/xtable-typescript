@@ -69,8 +69,8 @@ export function commitActions(input: CommitInput): object[] {
 }
 
 /**
- * Keeps files that Iceberg still uses safe from a VACUUM of the Delta table. The time reaches back to
- * 1972, so checkpoints leave out the entries of removed files, which carry the time 0.
+ * Keeps files that Iceberg still uses safe from a VACUUM of the Delta table. Some versions of VACUUM go
+ * by the age of a file and others by the time of its removal, so both have to look recent.
  */
 const keepFiles = 'interval 20000 days';
 
@@ -220,7 +220,7 @@ function removeAction(file: AddFile, dataChange: boolean): object {
   return {
     remove: {
       path,
-      deletionTimestamp: 0,
+      deletionTimestamp: Date.now(),
       dataChange,
       extendedFileMetadata: true,
       partitionValues,

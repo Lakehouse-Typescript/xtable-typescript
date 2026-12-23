@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import process from 'node:process';
 import { catalogTable, deltaTable, deltaTableOf } from './cli-tables.js';
 import { syncDeltaToIceberg } from './delta-to-iceberg/sync.js';
-import { XTableError, errorMessage, getXTableErrorCode } from './errors.js';
+import { XTableError, countOf, errorMessage, getXTableErrorCode } from './errors.js';
 import { syncIcebergToDelta } from './iceberg-to-delta/sync.js';
 import type { FileChanges, IcebergLocation, SyncOptions, SyncStatus } from './types.js';
 
@@ -106,19 +106,15 @@ async function packageVersion(): Promise<string> {
   return version;
 }
 
-function count(amount: number, what: string): string {
-  return `${amount} ${what}${amount === 1 ? '' : 's'}`;
-}
-
 function describe(report: Report, dryRun: boolean): string {
   const { status, filesAdded, filesRemoved, deletesUpdated, schemaChanged, warnings } = report;
   if (status === 'up-to-date') {
     return ['Up to date', ...warnings].join('\n');
   }
   const changes = [
-    `${count(filesAdded, 'file')} added`,
-    ...(filesRemoved > 0 ? [`${count(filesRemoved, 'file')} removed`] : []),
-    ...(deletesUpdated > 0 ? [`deleted rows changed in ${count(deletesUpdated, 'file')}`] : []),
+    `${countOf(filesAdded, 'file')} added`,
+    ...(filesRemoved > 0 ? [`${countOf(filesRemoved, 'file')} removed`] : []),
+    ...(deletesUpdated > 0 ? [`deleted rows changed in ${countOf(deletesUpdated, 'file')}`] : []),
     ...(schemaChanged ? ['new schema'] : []),
   ];
   const title = { created: 'Created', updated: 'Updated' }[status];

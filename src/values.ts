@@ -60,6 +60,11 @@ export function parseTimestampMicros(text: string): ParsedTimestamp | undefined 
   return { micros, digits: fraction.length };
 }
 
+/** Tells whether a time in the Delta log leaves its time zone to the reader. */
+export function isLocalTime(text: string | null | undefined): boolean {
+  return text !== null && text !== undefined && text !== '' && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text);
+}
+
 function offsetMinutes(zone: string | undefined): number {
   if (zone === undefined || zone.toUpperCase() === 'Z') {
     return 0;

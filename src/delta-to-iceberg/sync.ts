@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import type { DeltaTable } from 'delta-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
-import { XTableError, defined, errorMessage, getXTableErrorCode } from '../errors.js';
+import { XTableError, countOf, defined, errorMessage, getXTableErrorCode } from '../errors.js';
 import { dataFolder, icebergFolder, icebergStore, isIcebergConflict } from '../iceberg-store.js';
 import type { IcebergStore, TableChange } from '../iceberg-store.js';
 import { pathWithin } from '../locations.js';
@@ -12,6 +12,7 @@ import { assertOriginal } from '../origin.js';
 import { checkSyncOptions, retryConflicts } from '../options.js';
 import type { Checked } from '../options.js';
 import type { DeltaLocation, FileChanges, IcebergLocation, SyncOptions, SyncStatus } from '../types.js';
+import { isLocalTime } from '../values.js';
 import { writeDeletes } from './deletes.js';
 import { describeFile, filePartition, planDeletes, planFiles, prepareFiles } from './files.js';
 import type { DeletePlan, FilePlan, PreparedFile, PreparedFiles, SpecFields } from './files.js';
@@ -217,10 +218,7 @@ class DeltaToIcebergSync {
       files,
       added: prepared.files,
       deletes,
-      warnings:
-        prepared.int96 > 0
-          ? [`${prepared.int96} files store INT96 timestamps, which some Iceberg readers do not support`]
-          : [],
+      warnings: fileWarnings(prepared, schema),
     };
   }
 
@@ -373,6 +371,21 @@ class DeltaToIcebergSync {
       return { table, warnings };
     }
   }
+}
+
+function fileWarnings({ files, int96 }: PreparedFiles, { partitionFields }: SchemaPlan): string[] {
+  const times = partitionFields.filter(({ type }) => type === 'timestamptz');
+  const local = files.filter(({ add }) =>
+    times.some(({ storageName }) => isLocalTime(add.partitionValues[storageName])),
+  ).length;
+  return [
+    ...(int96 > 0
+      ? [`${countOf(int96, 'file')} with INT96 timestamps, which some Iceberg readers do not support`]
+      : []),
+    ...(local > 0
+      ? [`${countOf(local, 'file')} with partition times that name no time zone, read here as UTC`]
+      : []),
+  ];
 }
 
 function icebergSchema({ fields }: SchemaPlan): SchemaInput {
