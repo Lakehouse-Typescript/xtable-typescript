@@ -4,6 +4,7 @@ import type { DeltaTable } from 'delta-typescript';
 import { vectorPath } from '../binary.js';
 import { mapConcurrent } from '../concurrency.js';
 import type { DeltaStore } from '../delta-store.js';
+import { errorMessage } from '../errors.js';
 import { parseInterval } from '../intervals.js';
 import { vectorFolder } from './deletes.js';
 import type { ReadOptions } from './files.js';
@@ -34,9 +35,7 @@ export async function maintainLog(
     return [];
   } catch (error) {
     options.signal?.throwIfAborted();
-    return [
-      `The checkpoint after version ${version} failed: ${error instanceof Error ? error.message : String(error)}`,
-    ];
+    return [`The checkpoint after version ${version} failed: ${errorMessage(error)}`];
   }
 }
 

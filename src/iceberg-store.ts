@@ -377,12 +377,13 @@ async function conflicting<Result>(commit: Promise<Result>, name: string): Promi
   try {
     return await commit;
   } catch (error) {
-    const code = getIcebergErrorCode(error);
-    if (code === 'COMMIT_CONFLICT' || code === 'COMMIT_BASE_REPLACED') {
-      throw changedMeanwhile(name, error);
-    }
-    throw error;
+    throw isIcebergConflict(error) ? changedMeanwhile(name, error) : error;
   }
+}
+
+export function isIcebergConflict(error: unknown): boolean {
+  const code = getIcebergErrorCode(error);
+  return code === 'COMMIT_CONFLICT' || code === 'COMMIT_BASE_REPLACED';
 }
 
 function changedMeanwhile(name: string, cause?: unknown): XTableError {

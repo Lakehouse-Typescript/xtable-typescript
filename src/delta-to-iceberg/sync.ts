@@ -2,8 +2,8 @@ import { join } from 'node:path';
 import type { DeltaTable } from 'delta-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
-import { XTableError, defined, getXTableErrorCode } from '../errors.js';
-import { dataFolder, icebergFolder, icebergStore } from '../iceberg-store.js';
+import { XTableError, defined, errorMessage, getXTableErrorCode } from '../errors.js';
+import { dataFolder, icebergFolder, icebergStore, isIcebergConflict } from '../iceberg-store.js';
 import type { IcebergStore, TableChange } from '../iceberg-store.js';
 import { pathWithin } from '../locations.js';
 import { parseInterval } from '../intervals.js';
@@ -118,6 +118,11 @@ interface SyncPlan {
   readonly warnings: readonly string[];
 }
 
+interface TrimmedTable {
+  readonly table: IcebergTable;
+  readonly warnings: readonly string[];
+}
+
 class DeltaToIcebergSync {
   #rebuild: boolean;
 
@@ -147,8 +152,8 @@ class DeltaToIcebergSync {
       state?.sourceVersion === delta.version &&
       !state.rewritten
     ) {
-      const trimmed = dryRun ? table : await this.#trim(table, delta);
-      return result('up-to-date', delta, trimmed, { formatVersion });
+      const trimmed = dryRun ? { table, warnings: [] } : await this.#trim(table, delta);
+      return result('up-to-date', delta, trimmed.table, { formatVersion, warnings: trimmed.warnings });
     }
     const plan = await this.#plan(delta, table, state, formatVersion);
     const status = state?.sourceVersion === undefined ? 'created' : 'updated';
@@ -161,7 +166,11 @@ class DeltaToIcebergSync {
     }
     const base = table ?? (await this.#create(delta, plan));
     const committed = await this.#commit(delta, base, plan);
-    return result(status, delta, await this.#trim(committed, delta), plan);
+    const trimmed = await this.#trim(committed, delta);
+    return result(status, delta, trimmed.table, {
+      ...plan,
+      warnings: [...plan.warnings, ...trimmed.warnings],
+    });
   }
 
   async #checkTarget(table: IcebergTable, delta: DeltaTable): Promise<TargetState> {
@@ -350,10 +359,19 @@ class DeltaToIcebergSync {
     }
   }
 
-  #trim(table: IcebergTable, delta: DeltaTable): Promise<IcebergTable> {
+  /** The sync is already published here, so a failure becomes a warning. */
+  async #trim(table: IcebergTable, delta: DeltaTable): Promise<TrimmedTable> {
     const kept = parseInterval(delta.metadata.configuration['delta.deletedFileRetentionDuration']);
     const retentionMs = this.settings.historyRetentionMs ?? kept ?? week;
-    return trimHistory(table, this.store, { ...this.settings, retentionMs });
+    try {
+      const trimmed = await trimHistory(table, this.store, { ...this.settings, retentionMs });
+      return { table: trimmed, warnings: [] };
+    } catch (error) {
+      this.settings.signal?.throwIfAborted();
+      // Another sync that changes the table at this moment also trims it.
+      const warnings = isIcebergConflict(error) ? [] : [`Old snapshots remain: ${errorMessage(error)}`];
+      return { table, warnings };
+    }
   }
 }
 

@@ -50,3 +50,7 @@ export function defined<T>(value: T | null | undefined, what: string): T {
   }
   return value;
 }
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

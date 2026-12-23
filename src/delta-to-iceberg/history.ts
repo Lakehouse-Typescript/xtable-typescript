@@ -12,6 +12,8 @@ import { deleteFilePrefix } from './deletes.js';
 
 type RetainedSnapshot = DeepReadonly<Snapshot>;
 
+const day = 86_400_000;
+
 export interface HistoryOptions {
   /** Age in milliseconds after which a snapshot is forgotten. */
   readonly retentionMs: number;
@@ -34,7 +36,8 @@ export async function trimHistory(
     return table;
   }
   const trimmed = await store.expire(table, cutoff, options.signal);
-  await removeUnusedFiles(trimmed, store, now - options.retentionMs, options);
+  // Another sync may still be writing files that no snapshot uses yet.
+  await removeUnusedFiles(trimmed, store, now - Math.max(options.retentionMs, day), options);
   return trimmed;
 }
 
