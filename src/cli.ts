@@ -1,0 +1,154 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { readFile } from 'node:fs/promises';
+import process from 'node:process';
+import { catalogTable, deltaTable, deltaTableOf } from './cli-tables.js';
+import { syncDeltaToIceberg } from './delta-to-iceberg/sync.js';
+import { XTableError, errorMessage, getXTableErrorCode } from './errors.js';
+import { syncIcebergToDelta } from './iceberg-to-delta/sync.js';
+import type { FileChanges, IcebergLocation, SyncOptions, SyncStatus } from './types.js';
+
+const usage = `Usage: xtable delta-to-iceberg <delta table> [options]
+       xtable iceberg-to-delta <iceberg table> [options]
+
+A Delta table is a local directory or an s3:// location. An Iceberg table is a
+local directory, or a name such as sales.orders together with --rest.
+
+Options:
+  --target <table>        Where the other format goes. Defaults to the same table folder
+  --rest <url>            Iceberg REST catalog. Its token comes from ICEBERG_REST_TOKEN
+  --warehouse <name>      Warehouse of the REST catalog
+  --format-version <2|3>  Iceberg format version for delta-to-iceberg
+  --rebuild               Make the metadata of the target again from the current source
+  --dry-run               Check every file and report the changes without writing
+  --json                  Print the result as JSON
+  --version               Print the version
+  --help                  Print this help
+`;
+
+const settings = {
+  target: { type: 'string' },
+  rest: { type: 'string' },
+  warehouse: { type: 'string' },
+  'format-version': { type: 'string' },
+  rebuild: { type: 'boolean', default: false },
+  'dry-run': { type: 'boolean', default: false },
+  json: { type: 'boolean', default: false },
+  version: { type: 'boolean', default: false },
+  help: { type: 'boolean', default: false },
+} as const;
+
+type Values = ReturnType<typeof readArguments>['values'];
+
+interface Report extends FileChanges {
+  readonly status: SyncStatus;
+}
+
+const commands: Readonly<Record<string, (source: string, values: Values) => Promise<Report>>> = {
+  async 'delta-to-iceberg'(source, values) {
+    const version = values['format-version'];
+    if (version !== undefined && version !== '2' && version !== '3') {
+      throw new XTableError('INVALID_ARGUMENT', '--format-version must be 2 or 3');
+    }
+    const target = await icebergTarget(values);
+    return syncDeltaToIceberg(await deltaTable(source), {
+      ...syncOptions(values),
+      ...(target !== undefined && { target }),
+      ...(version !== undefined && { formatVersion: version === '2' ? 2 : 3 }),
+    });
+  },
+  async 'iceberg-to-delta'(source, values) {
+    const { rest, warehouse, target } = values;
+    if (values['format-version'] !== undefined) {
+      throw new XTableError('INVALID_ARGUMENT', '--format-version belongs to delta-to-iceberg');
+    }
+    if (rest === undefined) {
+      return syncIcebergToDelta(source, {
+        ...syncOptions(values),
+        ...(target !== undefined && { target: await deltaTable(target) }),
+      });
+    }
+    const table = await catalogTable(source, { rest, warehouse });
+    return syncIcebergToDelta(table, {
+      ...syncOptions(values),
+      target: await (target === undefined ? deltaTableOf(table) : deltaTable(target)),
+    });
+  },
+};
+
+async function icebergTarget({ target, rest, warehouse }: Values): Promise<IcebergLocation | undefined> {
+  if (rest === undefined) {
+    return target;
+  }
+  if (target === undefined) {
+    throw new XTableError('INVALID_ARGUMENT', 'Name the Iceberg table with --target, such as sales.orders');
+  }
+  return catalogTable(target, { rest, warehouse });
+}
+
+function readArguments(args: readonly string[]) {
+  try {
+    return parseArgs({ args: [...args], options: settings, allowPositionals: true });
+  } catch (cause) {
+    throw new XTableError('INVALID_ARGUMENT', errorMessage(cause), { cause });
+  }
+}
+
+const interrupt = new AbortController();
+
+function syncOptions({ rebuild, 'dry-run': dryRun }: Values): SyncOptions {
+  return { rebuild, dryRun, signal: interrupt.signal };
+}
+
+async function packageVersion(): Promise<string> {
+  const text = await readFile(new URL('../package.json', import.meta.url), 'utf8');
+  const { version }: { version: string } = JSON.parse(text);
+  return version;
+}
+
+function count(amount: number, what: string): string {
+  return `${amount} ${what}${amount === 1 ? '' : 's'}`;
+}
+
+function describe(report: Report, dryRun: boolean): string {
+  const { status, filesAdded, filesRemoved, deletesUpdated, schemaChanged, warnings } = report;
+  if (status === 'up-to-date') {
+    return ['Up to date', ...warnings].join('\n');
+  }
+  const changes = [
+    `${count(filesAdded, 'file')} added`,
+    ...(filesRemoved > 0 ? [`${count(filesRemoved, 'file')} removed`] : []),
+    ...(deletesUpdated > 0 ? [`deleted rows changed in ${count(deletesUpdated, 'file')}`] : []),
+    ...(schemaChanged ? ['new schema'] : []),
+  ];
+  const title = { created: 'Created', updated: 'Updated' }[status];
+  return [`${dryRun ? 'Dry run: ' : ''}${title}, ${changes.join(', ')}`, ...warnings].join('\n');
+}
+
+async function main(args: readonly string[]): Promise<string> {
+  const { values, positionals } = readArguments(args);
+  if (values.help) {
+    return usage;
+  }
+  if (values.version) {
+    return `${await packageVersion()}\n`;
+  }
+  const [command = '', source, ...others] = positionals;
+  const run = Object.hasOwn(commands, command) ? commands[command] : undefined;
+  if (!run || source === undefined || others.length > 0) {
+    throw new XTableError('INVALID_ARGUMENT', 'Pass a command and one table. See xtable --help');
+  }
+  const report = await run(source, values);
+  return values.json
+    ? `${JSON.stringify(report, (_key, value: unknown) => (typeof value === 'bigint' ? String(value) : value), 2)}\n`
+    : `${describe(report, values['dry-run'])}\n`;
+}
+
+process.once('SIGINT', () => interrupt.abort(new Error('Interrupted')));
+try {
+  process.stdout.write(await main(process.argv.slice(2)));
+} catch (error) {
+  const code = getXTableErrorCode(error);
+  process.stderr.write(`${code === undefined ? '' : `${code}: `}${errorMessage(error).trimEnd()}\n`);
+  process.exitCode = interrupt.signal.aborted ? 130 : 1;
+}
