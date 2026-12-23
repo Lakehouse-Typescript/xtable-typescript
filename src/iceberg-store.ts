@@ -366,7 +366,7 @@ async function creating<Table>(table: Promise<Table>): Promise<Table> {
   try {
     return await table;
   } catch (error) {
-    if (getIcebergErrorCode(error) === 'CATALOG_ALREADY_EXISTS') {
+    if (getIcebergErrorCode(error) === 'CATALOG_ALREADY_EXISTS' || isIcebergConflict(error)) {
       throw new XTableError('COMMIT_CONFLICT', 'Another sync created the table', { cause: error });
     }
     throw error;

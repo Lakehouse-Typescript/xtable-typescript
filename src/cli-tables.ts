@@ -1,4 +1,5 @@
 import { env } from 'node:process';
+import { getIcebergErrorCode } from 'iceberg-typescript';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import { createResolvingFileIO, localFileIO } from 'iceberg-typescript/storage';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
@@ -40,11 +41,20 @@ export async function deltaTable(location: string): Promise<DeltaLocation> {
 
 /** Opens local files, and S3 objects when the AWS client is installed. */
 async function fileAccess(): Promise<WritableFileIO> {
-  const s3 = await import('iceberg-typescript/s3').catch(() => undefined);
-  return createResolvingFileIO({
-    file: localFileIO,
-    ...(s3 && { s3: s3.createS3FileIO(s3Settings()) }),
-  });
+  const s3 = await s3Access();
+  return createResolvingFileIO({ file: localFileIO, ...(s3 && { s3 }) });
+}
+
+async function s3Access(): Promise<WritableFileIO | undefined> {
+  const { createS3FileIO } = await import('iceberg-typescript/s3');
+  try {
+    return createS3FileIO(s3Settings());
+  } catch (error) {
+    if (getIcebergErrorCode(error) === 'UNSUPPORTED_FEATURE') {
+      return;
+    }
+    throw error;
+  }
 }
 
 /** The Delta table that shares its folder with an Iceberg table of a catalog. */

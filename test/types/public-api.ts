@@ -1,0 +1,31 @@
+import { S3Storage } from 'delta-typescript/s3';
+import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
+import { RestCatalog } from 'iceberg-typescript/rest';
+import { localFileIO } from 'iceberg-typescript/storage';
+import { getXTableErrorCode, syncDeltaToIceberg, syncIcebergToDelta } from '../../src/index.js';
+import type { DeltaToIcebergResult, IcebergToDeltaResult, XTableErrorCode } from '../../src/index.js';
+
+const rest = await RestCatalog.connect('http://localhost:8181', { fileIO: () => localFileIO });
+const sql = await SQLiteCatalog.open('catalog.db', { name: 'lake', warehouse: '/lake' });
+const table = { namespace: ['sales'], name: 'orders' };
+const storage = new S3Storage({ bucket: 'lake', prefix: 'orders' });
+const signal = AbortSignal.timeout(60_000);
+
+const first: DeltaToIcebergResult = await syncDeltaToIceberg('/lake/orders');
+await syncDeltaToIceberg(new URL('file:///lake/orders'), {
+  target: '/lake/orders-iceberg',
+  formatVersion: 2,
+});
+await syncDeltaToIceberg(
+  { storage, location: 's3://lake/orders' },
+  { target: { catalog: rest, table, io: localFileIO }, dryRun: true, historyRetentionMs: 0, signal },
+);
+const second: IcebergToDeltaResult = await syncIcebergToDelta({ catalog: sql, table }, { rebuild: true });
+export const versions: [bigint, bigint | undefined] = [first.sourceVersion, second.version];
+
+// @ts-expect-error Only versions 2 and 3 exist.
+await syncDeltaToIceberg('/lake/orders', { formatVersion: 1 });
+// @ts-expect-error The Delta log has no format version.
+await syncIcebergToDelta('/lake/orders', { formatVersion: 2 });
+
+export const code: XTableErrorCode | undefined = getXTableErrorCode(new Error('other'));
