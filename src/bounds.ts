@@ -1,4 +1,16 @@
-import { decimalType, parseDateDays, parseDecimal, parseInteger, parseLong, parseTimestampMicros } from './values.js';
+import { rawNumber } from './json.js';
+import {
+  decimalType,
+  floorDivide,
+  formatDateDays,
+  formatDecimal,
+  formatTimestampMicros,
+  parseDateDays,
+  parseDecimal,
+  parseInteger,
+  parseLong,
+  parseTimestampMicros,
+} from './values.js';
 
 /** Longest text bound to carry over. Longer values add metadata without better pruning. */
 const maxTextBytes = 256;
@@ -103,4 +115,76 @@ export function encodeUnscaled(value: bigint): Uint8Array {
   const length = Math.floor(magnitude.toString(2).length / 8) + 1;
   const hex = BigInt.asUintN(length * 8, value).toString(16).padStart(length * 2, '0');
   return Buffer.from(hex, 'hex');
+}
+
+/**
+ * Decodes an Iceberg bound as a value for Delta statistics. Returns undefined when Delta has no
+ * exact and safe text for it.
+ */
+export function decodeBound(type: string, bytes: Uint8Array, side: 'lower' | 'upper'): unknown {
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (type) {
+    case 'string':
+      return decodeText(data);
+    case 'int':
+    case 'long':
+      return decodeInteger(data);
+    case 'float':
+    case 'double':
+      return decodeFloating(data);
+    case 'date': {
+      const days = decodeInteger(data);
+      return days === undefined ? undefined : ordinaryYear(formatDateDays(Number(days)));
+    }
+    case 'timestamp':
+    case 'timestamptz':
+      return decodeTimestamp(data, side, type === 'timestamptz' ? 'Z' : '');
+    default: {
+      const decimal = decimalType(type);
+      return decimal && data.length > 0
+        ? rawNumber(formatDecimal(BigInt.asIntN(data.length * 8, BigInt(`0x${data.toString('hex')}`)), decimal.scale))
+        : undefined;
+    }
+  }
+}
+
+function decodeText(data: Buffer): string | undefined {
+  const text = data.toString('utf8');
+  return data.length <= maxTextBytes && Buffer.from(text, 'utf8').equals(data) ? text : undefined;
+}
+
+/** Columns keep their old bounds when they widen, so the length tells how a value is stored. */
+function decodeInteger(data: Buffer): bigint | undefined {
+  if (data.length === 4) {
+    return BigInt(data.readInt32LE());
+  }
+  return data.length === 8 ? data.readBigInt64LE() : undefined;
+}
+
+function decodeFloating(data: Buffer): unknown {
+  let value = NaN;
+  if (data.length === 4) {
+    value = data.readFloatLE();
+  } else if (data.length === 8) {
+    value = data.readDoubleLE();
+  }
+  if (!Number.isFinite(value)) {
+    return;
+  }
+  return Object.is(value, -0) ? rawNumber('-0.0') : value;
+}
+
+/** Delta statistics hold milliseconds, so the bounds move outwards to the next one. */
+function decodeTimestamp(data: Buffer, side: 'lower' | 'upper', zone: string): string | undefined {
+  const micros = decodeInteger(data);
+  if (micros === undefined) {
+    return;
+  }
+  const millis = floorDivide(side === 'lower' ? micros : micros + 999n, 1000n);
+  return ordinaryYear(`${formatTimestampMicros(millis * 1000n).slice(0, -3)}${zone}`);
+}
+
+/** Years outside of 0001 to 9999 have no text that every reader understands. */
+function ordinaryYear(text: string): string | undefined {
+  return /^(?!0000)\d{4}-/.test(text) ? text : undefined;
 }

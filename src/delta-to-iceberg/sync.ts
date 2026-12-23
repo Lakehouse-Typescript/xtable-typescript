@@ -6,16 +6,20 @@ import { XTableError, defined, getXTableErrorCode } from '../errors.js';
 import { icebergStore } from '../iceberg-store.js';
 import type { IcebergStore, TableChange } from '../iceberg-store.js';
 import { pathWithin } from '../locations.js';
+import { parseInterval } from '../intervals.js';
 import { nameMappingProperty, readNameMapping } from '../name-mapping.js';
+import { assertOriginal } from '../origin.js';
+import { checkSyncOptions, retryConflicts } from '../options.js';
+import type { Checked } from '../options.js';
 import type { DeltaLocation, FileChanges, IcebergLocation, SyncOptions, SyncStatus } from '../types.js';
 import { writeDeletes } from './deletes.js';
 import { describeFile, filePartition, planDeletes, planFiles, prepareFiles } from './files.js';
 import type { DeletePlan, FilePlan, PreparedFile, SpecFields } from './files.js';
-import { parseInterval, trimHistory } from './history.js';
+import { trimHistory } from './history.js';
 import { planSchema, sameFields } from './schema.js';
 import type { SchemaPlan } from './schema.js';
-import { deltaSource } from './source.js';
-import type { DeltaSource } from './source.js';
+import { deltaStore } from '../delta-store.js';
+import type { DeltaStore } from '../delta-store.js';
 import {
   assertOnlyRewritten,
   assertSameSource,
@@ -53,13 +57,8 @@ export interface DeltaToIcebergResult extends FileChanges {
   readonly metadataLocation: string | undefined;
 }
 
-interface Settings extends Omit<DeltaToIcebergOptions, 'signal'> {
-  readonly concurrency: number;
-  readonly signal: AbortSignal | undefined;
-}
+type Settings = Checked<DeltaToIcebergOptions>;
 
-const commitAttempts = 5;
-const defaultConcurrency = 16;
 const week = 604_800_000;
 
 /** Makes a Delta table readable as an Iceberg table by writing Iceberg metadata for its files. */
@@ -68,39 +67,27 @@ export async function syncDeltaToIceberg(
   options: DeltaToIcebergOptions = {},
 ): Promise<DeltaToIcebergResult> {
   const settings = checkOptions(options);
-  const source = deltaSource(delta);
+  const source = deltaStore(delta);
   const store = icebergStore(options.target ?? defaultTarget(source));
   assertSeparate(source, store);
   if (options.rebuild) {
     await discardTarget(store, settings);
   }
-  for (let attempt = 1; ; attempt++) {
-    settings.signal?.throwIfAborted();
-    try {
-      return await new DeltaToIcebergSync(source, store, settings).run();
-    } catch (error) {
-      if (getXTableErrorCode(error) !== 'COMMIT_CONFLICT' || attempt === commitAttempts) {
-        throw error;
-      }
-    }
-  }
+  return retryConflicts(settings.signal, () => new DeltaToIcebergSync(source, store, settings).run());
 }
 
 function checkOptions(options: DeltaToIcebergOptions): Settings {
-  const { concurrency = defaultConcurrency, formatVersion, historyRetentionMs = 0, signal } = options;
-  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
-    throw new XTableError('INVALID_ARGUMENT', 'concurrency must be a positive integer');
-  }
+  const { formatVersion, historyRetentionMs = 0 } = options;
   if (formatVersion !== undefined && formatVersion !== 2 && formatVersion !== 3) {
     throw new XTableError('INVALID_ARGUMENT', 'formatVersion must be 2 or 3');
   }
   if (!Number.isFinite(historyRetentionMs) || historyRetentionMs < 0) {
     throw new XTableError('INVALID_ARGUMENT', 'historyRetentionMs must be zero or more milliseconds');
   }
-  return { ...options, concurrency, signal };
+  return checkSyncOptions(options);
 }
 
-function defaultTarget({ directory }: DeltaSource): string {
+function defaultTarget({ directory }: DeltaStore): string {
   if (directory === undefined) {
     throw new XTableError('INVALID_ARGUMENT', 'A Delta table in object storage needs a catalog target');
   }
@@ -109,7 +96,7 @@ function defaultTarget({ directory }: DeltaSource): string {
 }
 
 /** Refuses a target directory where one table would delete files of the other. */
-function assertSeparate(source: DeltaSource, store: IcebergStore): void {
+function assertSeparate(source: DeltaStore, store: IcebergStore): void {
   if (source.directory === undefined || !('directory' in store) || typeof store.directory !== 'string') {
     return;
   }
@@ -147,7 +134,7 @@ interface SyncPlan {
 
 class DeltaToIcebergSync {
   constructor(
-    readonly source: DeltaSource,
+    readonly source: DeltaStore,
     readonly store: IcebergStore,
     readonly settings: Settings,
   ) {}
@@ -158,6 +145,7 @@ class DeltaToIcebergSync {
     const loaded = await this.store.load(signal);
     const table = dryRun && rebuild ? undefined : loaded;
     const delta = await this.source.open();
+    assertOriginal(delta.metadata.configuration, this.source.location);
     const state = table && (await this.#checkTarget(table, delta));
     const formatVersion = this.#formatVersion(delta, table);
     if (

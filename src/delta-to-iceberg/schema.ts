@@ -1,18 +1,15 @@
 import type { DeltaArray, DeltaField, DeltaMap, DeltaSchema, DeltaTable, DeltaType } from 'delta-typescript';
-import type { DeepReadonly } from 'iceberg-typescript';
 import type { Field, IcebergType, Primitive } from 'iceberg-typescript/metadata';
 import { XTableError } from '../errors.js';
+import type { IcebergField, IcebergFieldType } from '../iceberg-schema.js';
 import { isRecord } from '../json.js';
 import { extendNameMapping, mappedNames } from '../name-mapping.js';
 import type { NameMapping } from '../name-mapping.js';
 import { decimalType } from '../values.js';
 
-type ReadonlyField = DeepReadonly<Field>;
-type ReadonlyType = DeepReadonly<IcebergType>;
-
 /** The parts of an existing Iceberg table that field IDs depend on. */
 export interface ExistingSchema {
-  readonly fields: readonly ReadonlyField[];
+  readonly fields: readonly IcebergField[];
   readonly lastColumnId: number;
   readonly mapping: NameMapping;
 }
@@ -107,7 +104,7 @@ class SchemaPlanner {
     this.#formatVersion = formatVersion;
   }
 
-  struct(schema: DeltaSchema, previous: readonly ReadonlyField[] | undefined, parent: string): PlannedStruct {
+  struct(schema: DeltaSchema, previous: readonly IcebergField[] | undefined, parent: string): PlannedStruct {
     const previousByName = new Map(
       previous?.map((field) => [this.#names.get(field.id) ?? field.name, field]),
     );
@@ -155,7 +152,7 @@ class SchemaPlanner {
   #field(
     source: DeltaField,
     storageName: string,
-    candidate: ReadonlyField | undefined,
+    candidate: IcebergField | undefined,
     path: string,
   ): { field: Field; mapping: MutableMapping } {
     const previous = candidate && keepsId(candidate.type, source.type) ? candidate : undefined;
@@ -196,7 +193,7 @@ class SchemaPlanner {
     return { field, mapping };
   }
 
-  #type(type: DeltaType, previous: ReadonlyType | undefined, path: string, nested: NestedIds): PlannedType {
+  #type(type: DeltaType, previous: IcebergFieldType | undefined, path: string, nested: NestedIds): PlannedType {
     if (typeof type === 'string') {
       return { type: primitiveType(type, path, this.#formatVersion), mapping: [] };
     }
@@ -209,7 +206,7 @@ class SchemaPlanner {
       : this.#map(type, previous, path, nested);
   }
 
-  #list(type: DeltaArray, previous: ReadonlyType | undefined, path: string, nested: NestedIds): PlannedType {
+  #list(type: DeltaArray, previous: IcebergFieldType | undefined, path: string, nested: NestedIds): PlannedType {
     const before = isType(previous, 'list') ? previous : undefined;
     const list: IcebergType = { type: 'list', 'element-id': 0, element: 'string', 'element-required': false };
     const element = this.#entry('element', before?.['element-id'], path, nested, (id) => {
@@ -220,7 +217,7 @@ class SchemaPlanner {
     return { type: list, mapping: [withFields(element.mapping, planned.mapping)] };
   }
 
-  #map(type: DeltaMap, previous: ReadonlyType | undefined, path: string, nested: NestedIds): PlannedType {
+  #map(type: DeltaMap, previous: IcebergFieldType | undefined, path: string, nested: NestedIds): PlannedType {
     const before = isType(previous, 'map') ? previous : undefined;
     const map: IcebergType = {
       type: 'map',
@@ -282,14 +279,14 @@ function withFields(mapping: MutableMapping, fields: MutableMapping[]): MutableM
   return mapping;
 }
 
-function structFields(type: ReadonlyType | undefined): readonly ReadonlyField[] | undefined {
+function structFields(type: IcebergFieldType | undefined): readonly IcebergField[] | undefined {
   return isType(type, 'struct') ? type.fields : undefined;
 }
 
 function isType<Kind extends 'struct' | 'list' | 'map'>(
-  type: ReadonlyType | undefined,
+  type: IcebergFieldType | undefined,
   kind: Kind,
-): type is Extract<ReadonlyType, { readonly type: Kind }> {
+): type is Extract<IcebergFieldType, { readonly type: Kind }> {
   return typeof type === 'object' && type.type === kind;
 }
 
@@ -325,7 +322,7 @@ function primitiveType(type: string, path: string, formatVersion: number): Primi
 }
 
 /** Tells whether a column can keep its field ID under Iceberg's type promotion rules. */
-function keepsId(before: ReadonlyType, type: DeltaType): boolean {
+function keepsId(before: IcebergFieldType, type: DeltaType): boolean {
   if (typeof type === 'string') {
     return typeof before === 'string' && promotes(before, primitives[type] ?? type);
   }
@@ -350,15 +347,15 @@ function promotes(before: string, after: string): boolean {
   );
 }
 
-export function sameFields(left: readonly ReadonlyField[], right: readonly ReadonlyField[]): boolean {
+export function sameFields(left: readonly IcebergField[], right: readonly IcebergField[]): boolean {
   return fieldsKey(left) === fieldsKey(right);
 }
 
-function fieldsKey(fields: readonly ReadonlyField[]): string {
+function fieldsKey(fields: readonly IcebergField[]): string {
   return JSON.stringify(fields.map(({ id, name, required, type, doc }) => [id, name, required, typeKey(type), doc]));
 }
 
-function typeKey(type: ReadonlyType): unknown {
+function typeKey(type: IcebergFieldType): unknown {
   if (typeof type === 'string') {
     return type.replaceAll(' ', '');
   }

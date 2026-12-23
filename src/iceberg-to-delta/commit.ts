@@ -1,0 +1,200 @@
+import { randomUUID } from 'node:crypto';
+import type { AddFile, DeltaSchema, DeltaTable, Metadata, Protocol } from 'delta-typescript';
+import type { IcebergTable } from 'iceberg-typescript/table';
+import { defined } from '../errors.js';
+import { deletesTag } from './deletes.js';
+import type { DeletionVector } from './deletes.js';
+import type { FileLayout, LiveFile } from './files.js';
+import { usesType } from './layout.js';
+import { partitionText } from './partitions.js';
+import { fileStatistics } from './statistics.js';
+import { currentSnapshotId, sourceConfiguration, transactions } from './target.js';
+
+export interface CommitPlan {
+  readonly schema: DeltaSchema;
+  readonly layout: FileLayout;
+  readonly added: readonly LiveFile[];
+  /** Files in both tables whose deleted rows changed. */
+  readonly changed: readonly LiveFile[];
+  readonly unchanged: readonly LiveFile[];
+  readonly removed: readonly AddFile[];
+}
+
+export interface CommitInput {
+  readonly table: IcebergTable;
+  /** The Delta table before this commit. */
+  readonly delta: DeltaTable | undefined;
+  readonly version: bigint;
+  readonly plan: CommitPlan;
+  /** New deletion vectors by data file location. */
+  readonly vectors: ReadonlyMap<string, DeletionVector>;
+  /** False when the commit only rewrites files, so that streaming readers can skip it. */
+  readonly dataChange: boolean;
+}
+
+/** Builds the Delta log actions that bring the table to the current Iceberg snapshot. */
+export function commitActions(input: CommitInput): object[] {
+  const { table, delta, version, plan, vectors } = input;
+  const snapshotId = currentSnapshotId(table);
+  const lastUpdated = Date.now();
+  const protocol = extendProtocol(delta?.protocol, {
+    columnMapping: plan.layout.mode !== 'none',
+    features: [
+      ...(vectors.size > 0 ? ['deletionVectors'] : []),
+      ...(usesType(plan.schema, 'timestamp_ntz') ? ['timestampNtz'] : []),
+      ...(usesType(plan.schema, 'variant') ? ['variantType'] : []),
+    ],
+  });
+  const metaData = buildMetadata(input, protocol);
+  const keepsMetadata = delta !== undefined && sameMetadata(delta.metadata, metaData);
+  return [
+    {
+      commitInfo: {
+        timestamp: lastUpdated,
+        operation: 'SYNC',
+        operationParameters: { source: 'ICEBERG', snapshotId: String(snapshotId) },
+        isBlindAppend: false,
+        engineInfo: 'xtable-typescript',
+        txnId: randomUUID(),
+      },
+    },
+    ...(delta && sameProtocol(delta.protocol, protocol) ? [] : [{ protocol }]),
+    ...(keepsMetadata ? [] : [{ metaData }]),
+    { txn: { appId: transactions.snapshot, version: snapshotId, lastUpdated } },
+    { txn: { appId: transactions.version, version, lastUpdated } },
+    ...fileActions(input),
+    ...(keepsMetadata ? [] : refreshedFiles(plan)),
+  ];
+}
+
+/** Keeps files that Iceberg still uses safe from a VACUUM of the Delta table. */
+const keepFiles = 'interval 36500 days';
+
+function buildMetadata({ table, delta, plan }: CommitInput, protocol: Protocol): Metadata {
+  const { mode, partitionColumns } = plan.layout;
+  const {
+    'delta.columnMapping.mode': _mode,
+    'delta.columnMapping.maxColumnId': _maxColumnId,
+    ...configuration
+  } = delta?.metadata.configuration ?? {};
+  return {
+    id: delta?.metadata.id ?? randomUUID(),
+    format: { provider: 'parquet', options: {} },
+    schemaString: JSON.stringify(plan.schema),
+    partitionColumns: partitionColumns.map(({ name }) => name),
+    configuration: {
+      'delta.deletedFileRetentionDuration': keepFiles,
+      ...configuration,
+      ...(mode !== 'none' && {
+        'delta.columnMapping.mode': mode,
+        'delta.columnMapping.maxColumnId': String(table.metadata['last-column-id']),
+      }),
+      ...(protocol.readerFeatures?.includes('deletionVectors') && { 'delta.enableDeletionVectors': 'true' }),
+      ...sourceConfiguration(table),
+    },
+    createdTime: delta?.metadata.createdTime ?? Date.now(),
+  };
+}
+
+/** Compares the parts of the metadata that a sync writes. */
+function sameMetadata(before: Metadata, after: Metadata): boolean {
+  const key = ({ schemaString, partitionColumns, configuration }: Metadata): string =>
+    JSON.stringify([schemaString, partitionColumns, Object.entries(configuration).sort()]);
+  return key(before) === key(after);
+}
+
+/** Adds the features that the table needs now and keeps the ones of earlier versions. */
+function extendProtocol(
+  current: Protocol | undefined,
+  needs: { readonly columnMapping: boolean; readonly features: readonly string[] },
+): Protocol {
+  const before = current?.readerFeatures ?? [];
+  const hadMapping = before.includes('columnMapping') || current?.minReaderVersion === 2;
+  const columnMapping = needs.columnMapping || hadMapping;
+  const features = new Set([...before, ...needs.features]);
+  if (features.size === 0) {
+    return columnMapping
+      ? { minReaderVersion: 2, minWriterVersion: 5 }
+      : { minReaderVersion: 1, minWriterVersion: 2 };
+  }
+  if (columnMapping) {
+    features.add('columnMapping');
+  }
+  const names = [...features].sort();
+  return { minReaderVersion: 3, minWriterVersion: 7, readerFeatures: names, writerFeatures: names };
+}
+
+function sameProtocol(before: Protocol, after: Protocol): boolean {
+  const key = ({ minReaderVersion, minWriterVersion, readerFeatures = [], writerFeatures = [] }: Protocol): string =>
+    JSON.stringify([minReaderVersion, minWriterVersion, [...readerFeatures].sort(), [...writerFeatures].sort()]);
+  return key(before) === key(after);
+}
+
+function fileActions({ plan, vectors, dataChange }: CommitInput): object[] {
+  const actions: object[] = plan.removed.map((file) => removeAction(file, dataChange));
+  for (const file of plan.added) {
+    actions.push({ add: addFile(file, plan.layout, vectors.get(file.task.file.path), dataChange) });
+  }
+  for (const file of plan.changed) {
+    const active = defined(file.active, 'Delta file');
+    const vector = vectors.get(file.task.file.path);
+    // A file with other deleted rows is a new entry, so the entry with the old rows has to go.
+    const isReplaced = vector !== undefined || Boolean(active.deletionVector);
+    if (isReplaced) {
+      actions.push(removeAction(active, dataChange));
+    }
+    actions.push({ add: addFile(file, plan.layout, vector, isReplaced && dataChange) });
+  }
+  return actions;
+}
+
+/** Writes files again whose statistics or partition values follow from new table metadata. */
+function refreshedFiles({ layout, unchanged }: CommitPlan): object[] {
+  return unchanged.flatMap((file) => {
+    const active = defined(file.active, 'Delta file');
+    const add = addFile(file, layout, active.deletionVector ?? undefined, false);
+    return add.stats === active.stats && sameValues(add.partitionValues, active.partitionValues) ? [] : [{ add }];
+  });
+}
+
+function sameValues(before: AddFile['partitionValues'], after: AddFile['partitionValues']): boolean {
+  const names = Object.keys(before);
+  return names.length === Object.keys(after).length && names.every((name) => before[name] === after[name]);
+}
+
+function addFile(
+  { path, task, deletes }: LiveFile,
+  { names, partitionColumns, partitionValues, statisticFields }: FileLayout,
+  deletionVector: DeletionVector | undefined,
+  dataChange: boolean,
+): AddFile {
+  const values = partitionValues(task);
+  return {
+    path,
+    partitionValues: Object.fromEntries(
+      partitionColumns.map((field) => [names.get(field.id) ?? field.name, partitionText(field, values.get(field.id))]),
+    ),
+    size: task.file.fileSize,
+    modificationTime: task.snapshotTimestamp ?? Date.now(),
+    dataChange,
+    stats: fileStatistics(task.file, statisticFields, names, deletionVector !== undefined),
+    ...(deletionVector && { deletionVector }),
+    ...(deletes !== undefined && { tags: { [deletesTag]: deletes } }),
+  };
+}
+
+function removeAction(file: AddFile, dataChange: boolean): object {
+  const { path, partitionValues, size, deletionVector, tags } = file;
+  return {
+    remove: {
+      path,
+      deletionTimestamp: Date.now(),
+      dataChange,
+      extendedFileMetadata: true,
+      partitionValues,
+      size,
+      ...(deletionVector && { deletionVector }),
+      ...(tags && { tags }),
+    },
+  };
+}

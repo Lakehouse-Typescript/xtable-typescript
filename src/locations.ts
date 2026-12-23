@@ -43,6 +43,37 @@ export function decodeDeltaPath(path: string): string {
   }
 }
 
+export function encodeDeltaPath(key: string): string {
+  return key
+    .split('/')
+    .map((part) => encodeURIComponent(part).replaceAll('%3D', '='))
+    .join('/');
+}
+
+/**
+ * Local paths that an Iceberg location can mean, most likely first. Hadoop reads the percent signs
+ * of a `file:///` location literally and other writers escape them. Empty for object storage.
+ */
+export function localPaths(location: string): readonly string[] {
+  if (isAbsolute(location)) {
+    return [location];
+  }
+  if (!/^file:/i.test(location)) {
+    return [];
+  }
+  const literal = location.replace(/^file:(?:\/\/(?:localhost)?(?=\/))?/i, '');
+  const path = sep === '\\' ? literal.replace(/^\/(?=[a-z]:)/i, '').replaceAll('/', sep) : literal;
+  if (/^file:\/(?!\/)/i.test(location) || !location.includes('%')) {
+    return [path];
+  }
+  return [fileURLToPath(location), path];
+}
+
+/** Identifies an object, whichever name of the same storage the URI starts with. */
+export function storageKey(uri: string): string {
+  return uri.replace(/^s3[an]?:\/\//i, 's3://').replace(/\/+$/, '');
+}
+
 /** Turns an absolute URI from the Delta log into an Iceberg location. */
 export function externalLocation(uri: string): string {
   if (/^file:/i.test(uri)) {

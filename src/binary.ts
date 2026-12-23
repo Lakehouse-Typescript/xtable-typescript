@@ -24,7 +24,7 @@ export function decodeZ85(text: string): Uint8Array {
 }
 
 /** Encodes bytes whose length is a multiple of four. */
-export function encodeZ85(bytes: Uint8Array): string {
+function encodeZ85(bytes: Uint8Array): string {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let text = '';
   for (let offset = 0; offset < bytes.length; offset += 4) {
@@ -72,4 +72,19 @@ export function checkBitmapMagic(bitmap: Uint8Array, source: string): void {
   if (magic !== bitmapMagic) {
     throw new XTableError('UNSUPPORTED_FEATURE', `Unsupported deletion vector format in ${source}`);
   }
+}
+
+const encodedUuidLength = 20;
+
+/** Expands a relative deletion vector reference: an optional folder, then a Z85 encoded UUID. */
+export function vectorPath(reference: string): string {
+  const prefix = reference.slice(0, -encodedUuidLength);
+  const hex = Buffer.from(decodeZ85(reference.slice(-encodedUuidLength))).toString('hex');
+  const uuid = hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+  return `${prefix === '' ? '' : `${prefix}/`}deletion_vector_${uuid}.bin`;
+}
+
+/** Shortens the folder and the UUID of a deletion vector file to the reference in the Delta log. */
+export function vectorReference(folder: string, uuid: string): string {
+  return folder + encodeZ85(Buffer.from(uuid.replaceAll('-', ''), 'hex'));
 }

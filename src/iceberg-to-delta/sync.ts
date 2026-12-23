@@ -1,0 +1,215 @@
+import type { DeltaTable } from 'delta-typescript';
+import type { IcebergTable } from 'iceberg-typescript/table';
+import { deltaStore } from '../delta-store.js';
+import type { DeltaStore } from '../delta-store.js';
+import { XTableError } from '../errors.js';
+import { icebergStore } from '../iceberg-store.js';
+import type { IcebergStore } from '../iceberg-store.js';
+import { stringifyJson } from '../json.js';
+import { hasScheme, localPaths } from '../locations.js';
+import { assertOriginal } from '../origin.js';
+import { checkSyncOptions, retryConflicts } from '../options.js';
+import type { Checked } from '../options.js';
+import type { DeltaLocation, FileChanges, IcebergLocation, SyncOptions, SyncStatus } from '../types.js';
+import { commitActions } from './commit.js';
+import type { CommitPlan } from './commit.js';
+import { readDeletedRows, writeVectors } from './deletes.js';
+import { hasCurrentDeletes, listLiveFiles, planLayout } from './files.js';
+import { deltaSchema } from './layout.js';
+import { maintainLog } from './maintenance.js';
+import {
+  assertOnlyRewritten,
+  assertSameSource,
+  commitKey,
+  currentSnapshotId,
+  layoutKey,
+  readMirrorState,
+  sourceConfiguration,
+} from './target.js';
+import type { MirrorState } from './target.js';
+
+export interface IcebergToDeltaOptions extends SyncOptions {
+  /** Where to write the Delta log. Defaults to the folder of a local Iceberg table. */
+  readonly target?: DeltaLocation;
+}
+
+export interface IcebergToDeltaResult extends FileChanges {
+  readonly status: SyncStatus;
+  /** Iceberg snapshot that the Delta table now shows. Undefined for a table without data. */
+  readonly sourceSnapshotId: bigint | undefined;
+  /** Version of the Delta table. Undefined for a dry run that would create it. */
+  readonly version: bigint | undefined;
+}
+
+type Settings = Checked<IcebergToDeltaOptions>;
+
+/** Makes an Iceberg table readable as a Delta table by writing a Delta log for its files. */
+export async function syncIcebergToDelta(
+  iceberg: IcebergLocation,
+  options: IcebergToDeltaOptions = {},
+): Promise<IcebergToDeltaResult> {
+  const settings = checkSyncOptions(options);
+  const source = icebergStore(iceberg);
+  return retryConflicts(settings.signal, () => new IcebergToDeltaSync(source, settings).run());
+}
+
+interface SyncPlan extends CommitPlan {
+  readonly schemaChanged: boolean;
+  readonly warnings: string[];
+}
+
+class IcebergToDeltaSync {
+  constructor(
+    readonly source: IcebergStore,
+    readonly settings: Settings,
+  ) {}
+
+  async run(): Promise<IcebergToDeltaResult> {
+    const { dryRun, rebuild, signal } = this.settings;
+    const location = this.settings.target;
+    // The target loads first, so the snapshot can only be the same or newer.
+    const early = location === undefined ? undefined : deltaStore(location);
+    const before = await early?.openIfPresent();
+    const table = await this.#open();
+    const target = early ?? deltaStore(defaultTarget(table));
+    const delta = early ? before : await target.openIfPresent();
+    const state = delta && readMirrorState(delta, target);
+    if (delta && state && !rebuild) {
+      assertSameSource(table, state, target);
+      await assertOnlyRewritten(delta, state, target);
+      if (isUpToDate(table, delta, state)) {
+        return result('up-to-date', table, delta.version);
+      }
+    }
+    const plan = await this.#plan(table, target, delta, state);
+    const status = delta ? 'updated' : 'created';
+    if (dryRun) {
+      return result(status, table, delta?.version, plan);
+    }
+    signal?.throwIfAborted();
+    const version = await this.#commit(table, target, delta, state, plan);
+    plan.warnings.push(...(await maintainLog(target, version, this.settings)));
+    return result(status, table, version, plan);
+  }
+
+  async #open(): Promise<IcebergTable> {
+    const table = await this.source.load(this.settings.signal);
+    if (!table) {
+      throw new XTableError('TABLE_NOT_FOUND', `No Iceberg table at ${this.source.name}`);
+    }
+    assertOriginal(table.properties(), this.source.name);
+    const version = table.metadata['format-version'];
+    if (version > 3) {
+      throw new XTableError('UNSUPPORTED_FEATURE', `${this.source.name} has Iceberg format version ${version}`);
+    }
+    return table;
+  }
+
+  async #plan(
+    table: IcebergTable,
+    target: DeltaStore,
+    delta: DeltaTable | undefined,
+    state: MirrorState | undefined,
+  ): Promise<SyncPlan> {
+    const { rebuild } = this.settings;
+    const source = sourceConfiguration(table);
+    const files = await listLiveFiles(table, target, delta, this.settings);
+    const isChecked = !rebuild && state?.layout === layoutKey(source);
+    const layout = await planLayout(table, target, files, isChecked ? delta : undefined, this.settings);
+    const live = new Set(files.map(({ path }) => path));
+    const external = files.filter(({ path }) => hasScheme(path)).length;
+    const schema = deltaSchema(table.schema.fields, layout);
+    return {
+      schemaChanged: delta !== undefined && delta.metadata.schemaString !== JSON.stringify(schema),
+      schema,
+      layout,
+      added: files.filter(({ active }) => !active),
+      changed: files.filter((file) => file.active && (rebuild || !hasCurrentDeletes(file))),
+      unchanged: files.filter((file) => file.active && !rebuild && hasCurrentDeletes(file)),
+      removed: delta?.files().filter(({ path }) => !live.has(path)) ?? [],
+      warnings:
+        external > 0
+          ? [`${external} files are outside of ${target.location}, so Delta reads them by absolute path`]
+          : [],
+    };
+  }
+
+  async #commit(
+    table: IcebergTable,
+    target: DeltaStore,
+    delta: DeltaTable | undefined,
+    state: MirrorState | undefined,
+    plan: SyncPlan,
+  ): Promise<bigint> {
+    const files = [...plan.added, ...plan.changed];
+    const deleted = await readDeletedRows(
+      table,
+      files.filter(({ deletes }) => deletes !== undefined).map(({ task }) => task),
+      { ...this.settings, io: this.source.io },
+    );
+    const { key, vectors } = await writeVectors(target, deleted);
+    const version = delta ? delta.version + 1n : 0n;
+    const dataChange = !onlyRewritten(table, state?.snapshotId);
+    const actions = commitActions({ table, delta, version, plan, vectors, dataChange });
+    try {
+      await target.create(commitKey(version), Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join('')));
+    } catch (error) {
+      if (key !== undefined && error instanceof XTableError) {
+        await target.storage.remove?.(key).catch(() => {});
+      }
+      throw error;
+    }
+    return version;
+  }
+}
+
+function defaultTarget(table: IcebergTable): string {
+  const [path] = localPaths(table.location());
+  if (path === undefined) {
+    throw new XTableError(
+      'INVALID_ARGUMENT',
+      `Pass a target with a storage adapter to write a Delta log to ${table.location()}`,
+    );
+  }
+  return path;
+}
+
+function isUpToDate(table: IcebergTable, delta: DeltaTable, state: MirrorState): boolean {
+  return (
+    state.version === delta.version &&
+    state.snapshotId === currentSnapshotId(table) &&
+    state.layout === layoutKey(sourceConfiguration(table))
+  );
+}
+
+/** Tells whether every snapshot since the last sync only rewrote files, as a compaction does. */
+function onlyRewritten(table: IcebergTable, synced: bigint | undefined): boolean {
+  const snapshots = new Map(table.metadata.snapshots?.map((snapshot) => [snapshot['snapshot-id'], snapshot]));
+  let snapshot = table.currentSnapshot();
+  while (snapshot && snapshot['snapshot-id'] !== synced) {
+    const parent = snapshot['parent-snapshot-id'];
+    if (snapshot.summary?.operation !== 'replace' || parent === undefined || parent === null) {
+      return false;
+    }
+    snapshot = snapshots.get(parent);
+  }
+  return snapshot !== undefined;
+}
+
+function result(
+  status: SyncStatus,
+  table: IcebergTable,
+  version: bigint | undefined,
+  plan?: SyncPlan,
+): IcebergToDeltaResult {
+  return {
+    status,
+    sourceSnapshotId: table.currentSnapshot()?.['snapshot-id'],
+    version,
+    filesAdded: plan?.added.length ?? 0,
+    filesRemoved: plan?.removed.length ?? 0,
+    deletesUpdated: plan?.changed.length ?? 0,
+    schemaChanged: plan?.schemaChanged ?? false,
+    warnings: plan?.warnings ?? [],
+  };
+}

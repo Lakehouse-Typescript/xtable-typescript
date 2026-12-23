@@ -3,9 +3,10 @@ import type { DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { XTableError } from '../errors.js';
 import type { IcebergStore } from '../iceberg-store.js';
+import { sourceFormatProperty } from '../origin.js';
 
 const properties = {
-  sourceFormat: 'xtable.source.format',
+  sourceFormat: sourceFormatProperty,
   sourceId: 'xtable.source.id',
   sourceVersion: 'xtable.source.version',
   snapshotId: 'xtable.target.snapshot-id',

@@ -1,8 +1,8 @@
 import type { AddFile } from 'delta-typescript';
 import { decodeDeletionVector } from 'iceberg-typescript/puffin';
-import { checkBitmapMagic, decodeZ85, frameBitmap, unframeBitmap } from '../binary.js';
+import { checkBitmapMagic, decodeZ85, frameBitmap, unframeBitmap, vectorPath } from '../binary.js';
 import { XTableError } from '../errors.js';
-import type { DeltaSource } from './source.js';
+import type { DeltaStore } from '../delta-store.js';
 
 export type DeletionVector = NonNullable<AddFile['deletionVector']>;
 
@@ -13,7 +13,7 @@ export interface DeletedRows {
 }
 
 export async function readDeletedRows(
-  source: DeltaSource,
+  source: DeltaStore,
   file: AddFile,
   vector: DeletionVector,
   signal?: AbortSignal,
@@ -31,7 +31,7 @@ export async function readDeletedRows(
 }
 
 async function readFrame(
-  source: DeltaSource,
+  source: DeltaStore,
   vector: DeletionVector,
   label: string,
   signal: AbortSignal | undefined,
@@ -52,16 +52,6 @@ async function readFrame(
   const frame = await source.vectorReader(vector, path, signal)(Number(vector.offset ?? 1), size + 8);
   unframeBitmap(frame, label);
   return frame;
-}
-
-const encodedUuidLength = 20;
-
-/** Expands a relative deletion vector reference: an optional folder, then a Z85 encoded UUID. */
-function vectorPath(reference: string): string {
-  const prefix = reference.slice(0, -encodedUuidLength);
-  const hex = Buffer.from(decodeZ85(reference.slice(-encodedUuidLength))).toString('hex');
-  const uuid = hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
-  return `${prefix === '' ? '' : `${prefix}/`}deletion_vector_${uuid}.bin`;
 }
 
 /** Identifies the content of a deletion vector. Files are immutable, so equal keys mean equal rows. */

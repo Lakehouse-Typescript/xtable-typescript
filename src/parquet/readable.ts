@@ -1,104 +1,55 @@
-import type { Field, IcebergType, ListType, MapType } from 'iceberg-typescript/metadata';
+import type { IcebergField, IcebergFieldType } from '../iceberg-schema.js';
 import { XTableError } from '../errors.js';
 import { decimalType } from '../values.js';
 import type { ParquetFooter, ParquetNode } from './footer.js';
 
-export interface ReadableOptions {
-  readonly path: string;
-  /** Name that data files use for each column, by field ID. */
-  readonly names: ReadonlyMap<number, string>;
-  /**
-   * How the source table finds a column in a file. With `name`, a file that has field IDs must
-   * agree on both, because one format reads by name and the other by ID.
-   */
-  readonly match: 'name' | 'id';
-}
-
-export interface ReadableResult {
+/** Walks the columns of a file next to the table schema and checks that every type is readable. */
+export abstract class ColumnCheck {
   /** The file stores timestamps in the INT96 layout. */
-  readonly int96: boolean;
-  /** Double columns that the file stores as 32-bit floats. */
-  readonly floatIds: ReadonlySet<number>;
-}
-
-/** Checks that a file reads the same through Delta column rules and Iceberg field IDs. */
-export function checkReadable(
-  footer: ParquetFooter,
-  fields: readonly Field[],
-  options: ReadableOptions,
-): ReadableResult {
-  const check = new Check(footer.hasIds, options);
-  check.struct(fields, footer.columns, []);
-  return { int96: check.int96, floatIds: check.floatIds };
-}
-
-class Check {
   int96 = false;
+  /** Double columns that the file stores as 32-bit floats. */
   readonly floatIds = new Set<number>();
 
   constructor(
-    readonly hasIds: boolean,
-    readonly options: ReadableOptions,
+    readonly footer: ParquetFooter,
+    readonly path: string,
   ) {}
 
-  struct(fields: readonly Field[], nodes: readonly ParquetNode[], parent: readonly string[]): void {
-    const byName = new Map(nodes.map((node) => [node.name, node]));
-    const byId = new Map(nodes.flatMap((node) => (node.id === undefined ? [] : [[node.id, node] as const])));
+  /** Finds the column of a field among the columns of its parent. */
+  protected abstract find(
+    field: IcebergField,
+    nodes: readonly ParquetNode[],
+    path: readonly string[],
+  ): ParquetNode | undefined;
+
+  struct(fields: readonly IcebergField[], nodes: readonly ParquetNode[], parent: readonly string[]): void {
     for (const field of fields) {
       const path = [...parent, field.name];
-      const name = this.options.names.get(field.id) ?? field.name;
-      const node = this.#find(name, field.id, byName, byId, path);
+      const node = this.find(field, nodes, path);
       if (node) {
         this.#column(field.type, node, path);
         if (field.type === 'double' && node.type === 'FLOAT') {
           this.floatIds.add(field.id);
         }
-      } else {
-        this.#missing(name, nodes, path);
       }
     }
   }
 
-  #find(
-    name: string,
-    id: number,
-    byName: ReadonlyMap<string, ParquetNode>,
-    byId: ReadonlyMap<number, ParquetNode>,
-    path: readonly string[],
-  ): ParquetNode | undefined {
-    const named = byName.get(name);
-    if (!this.hasIds) {
-      return named;
-    }
-    const identified = byId.get(id);
-    if (identified !== named && (this.options.match === 'name' || !identified)) {
-      const found = named ?? identified;
-      throw this.#problem(
-        path,
-        `the file has column '${found?.name}' with field ID ${found?.id ?? 'none'}, expected ` +
-          `'${name}' with field ID ${id}`,
-      );
-    }
-    return identified;
+  protected problem(path: readonly string[], detail: string): XTableError {
+    return new XTableError(
+      'UNREADABLE_FILE',
+      `Column '${path.join('.')}' cannot be read in both formats from ${this.path}: ${detail}`,
+    );
   }
 
-  #missing(name: string, nodes: readonly ParquetNode[], path: readonly string[]): void {
-    const similar = this.hasIds
-      ? undefined
-      : nodes.find((node) => node.name.toLowerCase() === name.toLowerCase());
-    if (similar) {
-      throw this.#problem(path, `the file spells the column '${similar.name}'`);
-    }
-  }
-
-  #column(type: IcebergType, node: ParquetNode, path: readonly string[]): void {
+  #column(type: IcebergFieldType, node: ParquetNode, path: readonly string[]): void {
     if (node.repetition === 'repeated') {
-      throw this.#problem(path, 'the file stores a repeated value without a list');
+      throw this.problem(path, 'the file stores a repeated value without a list');
     }
     this.#value(type, node, path);
   }
 
-  #value(type: IcebergType, node: ParquetNode, path: readonly string[]): void {
+  #value(type: IcebergFieldType, node: ParquetNode, path: readonly string[]): void {
     if (typeof type === 'string') {
       this.#primitive(type, node, path);
       return;
@@ -106,7 +57,7 @@ class Check {
     switch (type.type) {
       case 'struct':
         if (node.type !== undefined || node.annotation) {
-          throw this.#problem(path, `the file stores ${describe(node)}, expected a struct`);
+          throw this.problem(path, `the file stores ${describe(node)}, expected a struct`);
         }
         this.struct(type.fields, node.children, path);
         return;
@@ -117,25 +68,25 @@ class Check {
         this.#map(type, node, path);
         return;
       default:
-        throw this.#problem(path, `type ${JSON.stringify(type)} is not supported`);
+        throw this.problem(path, `type ${JSON.stringify(type)} is not supported`);
     }
   }
 
-  #list(type: ListType, node: ParquetNode, path: readonly string[]): void {
+  #list(type: Extract<IcebergFieldType, { readonly type: 'list' }>, node: ParquetNode, path: readonly string[]): void {
     const [repeated, ...rest] = node.children;
     if (node.annotation?.kind !== 'list' || repeated?.repetition !== 'repeated' || rest.length > 0) {
-      throw this.#problem(path, `the file stores ${describe(node)}, expected a list`);
+      throw this.problem(path, `the file stores ${describe(node)}, expected a list`);
     }
     const element = listElement(node, repeated);
     this.#nested(type['element-id'], element, [...path, 'element']);
     this.#value(type.element, element, [...path, 'element']);
   }
 
-  #map(type: MapType, node: ParquetNode, path: readonly string[]): void {
+  #map(type: Extract<IcebergFieldType, { readonly type: 'map' }>, node: ParquetNode, path: readonly string[]): void {
     const [entries] = node.children;
     const [key, value] = entries?.children ?? [];
     if (node.annotation?.kind !== 'map' || entries?.repetition !== 'repeated' || !key || !value) {
-      throw this.#problem(path, `the file stores ${describe(node)}, expected a map`);
+      throw this.problem(path, `the file stores ${describe(node)}, expected a map`);
     }
     this.#nested(type['key-id'], key, [...path, 'key']);
     this.#nested(type['value-id'], value, [...path, 'value']);
@@ -145,25 +96,18 @@ class Check {
 
   /** Iceberg readers drop a list or map whose entries have no ID in a file that has IDs. */
   #nested(id: number, node: ParquetNode, path: readonly string[]): void {
-    if (this.hasIds && node.id !== id) {
-      throw this.#problem(path, `the file has field ID ${node.id ?? 'none'}, expected ${id}`);
+    if (this.footer.hasIds && node.id !== id) {
+      throw this.problem(path, `the file has field ID ${node.id ?? 'none'}, expected ${id}`);
     }
   }
 
   #primitive(type: string, node: ParquetNode, path: readonly string[]): void {
     if (!readsAs(type, node)) {
-      throw this.#problem(path, `the file stores ${describe(node)}, expected ${type}`);
+      throw this.problem(path, `the file stores ${describe(node)}, expected ${type}`);
     }
     if (node.type === 'INT96') {
       this.int96 = true;
     }
-  }
-
-  #problem(path: readonly string[], detail: string): XTableError {
-    return new XTableError(
-      'UNREADABLE_FILE',
-      `Column '${path.join('.')}' cannot be read in both formats from ${this.options.path}: ${detail}`,
-    );
   }
 }
 

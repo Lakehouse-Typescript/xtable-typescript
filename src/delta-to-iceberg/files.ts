@@ -3,11 +3,11 @@ import type { Field } from 'iceberg-typescript/metadata';
 import type { DataFileDescriptor, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
 import { readFooter } from '../parquet/footer.js';
-import { checkReadable } from '../parquet/readable.js';
 import { partitionValue } from '../values.js';
 import { fileMetrics } from './metrics.js';
+import { checkReadable } from './readable.js';
 import type { SchemaPlan } from './schema.js';
-import type { DeltaSource } from './source.js';
+import type { DeltaStore } from '../delta-store.js';
 import { readDeletedRows, vectorKey } from './vectors.js';
 import type { DeletedRows } from './vectors.js';
 
@@ -30,7 +30,7 @@ export interface ReadOptions {
 
 /** Compares the live files of both tables. */
 export async function planFiles(
-  source: DeltaSource,
+  source: DeltaStore,
   delta: DeltaTable,
   table: IcebergTable | undefined,
   repartitioned: boolean,
@@ -59,7 +59,7 @@ export interface PreparedFile extends SourceFile {
 
 /** Reads the footer of each file, checks that both formats read it alike and collects metrics. */
 export async function prepareFiles(
-  source: DeltaSource,
+  source: DeltaStore,
   files: readonly SourceFile[],
   schema: SchemaPlan,
   { concurrency, signal }: ReadOptions,
@@ -71,11 +71,7 @@ export async function prepareFiles(
     signal?.throwIfAborted();
     const { path, size } = file.add;
     const footer = await readFooter(source.fileReader(path, signal), Number(size), file.location);
-    const readable = checkReadable(footer, schema.fields, {
-      path: file.location,
-      names: schema.storageNames,
-      match: schema.match,
-    });
+    const readable = checkReadable(footer, file.location, schema);
     int96 += readable.int96 ? 1 : 0;
     const metrics = fileMetrics(file.add, footer.rows, statisticFields, schema.storageNames, readable.floatIds);
     return { ...file, rows: footer.rows, metrics };
@@ -124,7 +120,7 @@ export interface DeletePlan {
 
 /** Finds the files whose deleted rows differ from the last sync and reads those rows. */
 export async function planDeletes(
-  source: DeltaSource,
+  source: DeltaStore,
   { added, kept }: FilePlan,
   synced: () => Promise<DeltaTable | undefined>,
   { concurrency, signal }: ReadOptions,
