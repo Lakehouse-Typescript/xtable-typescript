@@ -13,21 +13,14 @@ function sourceFiles(directory) {
     if (entry.isDirectory()) {
       return sourceFiles(file);
     }
-    return /\.(?:ts|tsx|mts)$/.test(entry.name) &&
-      !entry.name.endsWith('.d.ts')
-      ? [file]
-      : [];
+    return /\.(?:ts|tsx|mts)$/.test(entry.name) && !entry.name.endsWith('.d.ts') ? [file] : [];
   });
 }
 
 function statements(file) {
   return parse(readFileSync(file, 'utf8'), {
     sourceType: 'module',
-    plugins: [
-      'typescript',
-      'decorators-legacy',
-      ...(extname(file) === '.tsx' ? ['jsx'] : []),
-    ],
+    plugins: ['typescript', 'decorators-legacy', ...(extname(file) === '.tsx' ? ['jsx'] : [])],
     errorRecovery: true,
     allowUndeclaredExports: true,
   }).program.body;
@@ -74,34 +67,23 @@ function isNumeric(type) {
 }
 
 function isInternal(node) {
-  return node.leadingComments?.some((comment) =>
-    /@internal\b/.test(comment.value),
-  );
+  return node.leadingComments?.some((comment) => /@internal\b/.test(comment.value));
 }
 
 function isErrorClass(node) {
   const className = name(node.id);
   const base = name(node.superClass);
-  return (
-    className &&
-    (/(?:Error|Exception)$/.test(className) || base?.endsWith('Error'))
-  );
+  return className && (/(?:Error|Exception)$/.test(className) || base?.endsWith('Error'));
 }
 
 const registered = new Set();
 for (const statement of statements(catalogFile)) {
-  if (
-    statement.type !== 'ExportNamedDeclaration' ||
-    !statement.source ||
-    statement.exportKind === 'type'
-  ) {
+  if (statement.type !== 'ExportNamedDeclaration' || !statement.source || statement.exportKind === 'type') {
     continue;
   }
   const file = resolveSource(catalogFile, statement.source.value);
   if (!file) {
-    problems.push(
-      `Unresolved error catalog source ${statement.source.value}`,
-    );
+    problems.push(`Unresolved error catalog source ${statement.source.value}`);
     continue;
   }
   for (const specifier of statement.specifiers) {
@@ -118,11 +100,7 @@ for (const file of sourceFiles(sourceRoot)) {
   const body = statements(file);
   const exports = new Map();
   for (const statement of body) {
-    if (
-      statement.type !== 'ExportNamedDeclaration' ||
-      statement.source ||
-      statement.exportKind === 'type'
-    ) {
+    if (statement.type !== 'ExportNamedDeclaration' || statement.source || statement.exportKind === 'type') {
       continue;
     }
     for (const specifier of statement.specifiers) {
@@ -133,8 +111,7 @@ for (const file of sourceFiles(sourceRoot)) {
   }
   for (const statement of body) {
     const exported =
-      statement.type === 'ExportNamedDeclaration' ||
-      statement.type === 'ExportDefaultDeclaration';
+      statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportDefaultDeclaration';
     const declaration = exported ? statement.declaration : statement;
     if (!declaration) {
       continue;
@@ -155,26 +132,17 @@ for (const file of sourceFiles(sourceRoot)) {
       }
       if (publicName && !registered.has(`${file}:${publicName}`)) {
         const location = `${display(file)}:${declaration.loc.start.line}`;
-        problems.push(
-          `${location} ${publicName} is missing from the error catalog`,
-        );
+        problems.push(`${location} ${publicName} is missing from the error catalog`);
       }
     }
-    if (
-      declaration.type !== 'TSInterfaceDeclaration' &&
-      declaration.type !== 'TSTypeAliasDeclaration'
-    ) {
+    if (declaration.type !== 'TSInterfaceDeclaration' && declaration.type !== 'TSTypeAliasDeclaration') {
       continue;
     }
     const limitType = name(declaration.id);
     if (
-      ![
-        'Limits',
-        'LimitOptions',
-        'PaginationOptions',
-        'TimeoutOptions',
-        'RateLimitOptions',
-      ].some((suffix) => limitType?.endsWith(suffix))
+      !['Limits', 'LimitOptions', 'PaginationOptions', 'TimeoutOptions', 'RateLimitOptions'].some((suffix) =>
+        limitType?.endsWith(suffix),
+      )
     ) {
       continue;
     }
@@ -183,27 +151,19 @@ for (const file of sourceFiles(sourceRoot)) {
         ? declaration.body.body
         : (declaration.typeAnnotation?.members ?? []);
     for (const member of members) {
-      if (
-        member.type !== 'TSPropertySignature' ||
-        !isNumeric(member.typeAnnotation?.typeAnnotation)
-      ) {
+      if (member.type !== 'TSPropertySignature' || !isNumeric(member.typeAnnotation?.typeAnnotation)) {
         continue;
       }
       const property = name(member.key);
       if (
-        ['timeout', 'duration', 'delay', 'interval', 'timelimit'].some(
-          (suffix) => property?.toLowerCase().endsWith(suffix),
+        ['timeout', 'duration', 'delay', 'interval', 'timelimit'].some((suffix) =>
+          property?.toLowerCase().endsWith(suffix),
         ) ||
-        /^(?:maxSize|sizeLimit|maxMemory|memoryLimit)$/i.test(
-          property ?? '',
-        ) ||
-        (limitType.endsWith('RateLimitOptions') &&
-          /^(?:rate|rateLimit|maxRate)$/i.test(property ?? ''))
+        /^(?:maxSize|sizeLimit|maxMemory|memoryLimit)$/i.test(property ?? '') ||
+        (limitType.endsWith('RateLimitOptions') && /^(?:rate|rateLimit|maxRate)$/i.test(property ?? ''))
       ) {
         const location = `${display(file)}:${member.loc.start.line}`;
-        problems.push(
-          `${location} ${limitType}.${property} needs a unit or resource name`,
-        );
+        problems.push(`${location} ${limitType}.${property} needs a unit or resource name`);
       }
     }
   }

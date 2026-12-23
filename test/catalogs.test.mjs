@@ -133,6 +133,8 @@ test('the command works with a REST catalog', async (context) => {
   assert.deepEqual(toDelta, { code: 0, out: 'Created, 1 file added\n', error: '' });
   assert.equal((await rowsOf(await openTable(join(root, 'sales', 'events')))).length, 2);
 
+  const missing = await runCli(['iceberg-to-delta', 'sales.none', '--rest', url]);
+  assert.match(missing.error, /^TABLE_NOT_FOUND: No Iceberg table/);
   const unnamed = await runCli(['delta-to-iceberg', folder, '--rest', url]);
   assert.match(unnamed.error, /^INVALID_ARGUMENT: Name the Iceberg table/);
 });

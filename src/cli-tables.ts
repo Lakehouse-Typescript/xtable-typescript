@@ -4,6 +4,7 @@ import { RestCatalog } from 'iceberg-typescript/rest';
 import { createResolvingFileIO, localFileIO } from 'iceberg-typescript/storage';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import { XTableError } from './errors.js';
+import { icebergStore } from './iceberg-store.js';
 import type { DeltaLocation, IcebergCatalogTable } from './types.js';
 
 const s3Package = '@aws-sdk/client-s3';
@@ -58,9 +59,13 @@ async function s3Access(): Promise<WritableFileIO | undefined> {
 }
 
 /** The Delta table that shares its folder with an Iceberg table of a catalog. */
-export async function deltaTableOf({ catalog, table }: IcebergCatalogTable): Promise<DeltaLocation> {
-  const { metadata } = await catalog.loadTable(table);
-  return deltaTable(metadata.location);
+export async function deltaTableOf(iceberg: IcebergCatalogTable): Promise<DeltaLocation> {
+  const store = icebergStore(iceberg);
+  const table = await store.load(undefined);
+  if (!table) {
+    throw new XTableError('TABLE_NOT_FOUND', `No Iceberg table at ${store.name}`);
+  }
+  return deltaTable(table.metadata.location);
 }
 
 export interface CatalogOptions {
