@@ -8,6 +8,9 @@ export function assertOriginal(settings: Readonly<Record<string, string>>, name:
   const format = settings[sourceFormatProperty];
   if (format !== undefined) {
     const original = format === 'ICEBERG' ? 'an Iceberg' : 'a Delta';
-    throw new XTableError('INVALID_ARGUMENT', `${name} is a copy of ${original} table. Sync from the original`);
+    throw new XTableError(
+      'INVALID_ARGUMENT',
+      `${name} is a copy of ${original} table. Sync from the original`,
+    );
   }
 }

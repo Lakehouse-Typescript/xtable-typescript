@@ -17,7 +17,11 @@ export type PhysicalType = (typeof physicalTypes)[number];
 export type Annotation =
   | { readonly kind: 'string' | 'list' | 'map' | 'enum' | 'date' | 'json' | 'bson' | 'uuid' | 'variant' }
   | { readonly kind: 'decimal'; readonly precision: number; readonly scale: number }
-  | { readonly kind: 'time' | 'timestamp'; readonly unit: 'millis' | 'micros' | 'nanos'; readonly utc: boolean }
+  | {
+      readonly kind: 'time' | 'timestamp';
+      readonly unit: 'millis' | 'micros' | 'nanos';
+      readonly utc: boolean;
+    }
   | { readonly kind: 'integer'; readonly bits: number; readonly signed: boolean }
   | { readonly kind: 'other' };
 
@@ -284,7 +288,11 @@ function convertedAnnotation({ converted, precision = 0, scale = 0 }: SchemaElem
   }
 }
 
-function readChildren(elements: Iterator<SchemaElement, undefined>, count: number, depth: number): ParquetNode[] {
+function readChildren(
+  elements: Iterator<SchemaElement, undefined>,
+  count: number,
+  depth: number,
+): ParquetNode[] {
   if (depth > 100) {
     throw new XTableError('CORRUPT_DATA', 'The Parquet schema is nested too deeply');
   }

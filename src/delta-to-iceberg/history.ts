@@ -5,8 +5,8 @@ import { indexSchema, schemaFor, specsFor } from 'iceberg-typescript/metadata';
 import type { Snapshot } from 'iceberg-typescript/metadata';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
+import { dataFolder, metadataFolder } from '../iceberg-store.js';
 import type { IcebergStore } from '../iceberg-store.js';
-import { joinLocation } from '../locations.js';
 import { mappedNames, readNameMapping } from '../name-mapping.js';
 import { deleteFilePrefix } from './deletes.js';
 
@@ -69,11 +69,10 @@ async function removeUnusedFiles(
   const used = await usedFiles(table, io.read.bind(io), concurrency, signal);
   const unused: string[] = [];
   for (const [folder, pattern] of [
-    ['metadata', /\.avro$/],
-    ['data', new RegExp(`^${deleteFilePrefix}`)],
+    [metadataFolder(table), /\.avro$/],
+    [dataFolder(table), new RegExp(`^${deleteFilePrefix}`)],
   ] as const) {
-    const directory = joinLocation(table.location(), folder);
-    for await (const { path, lastModifiedMs } of io.listFiles(directory, signal)) {
+    for await (const { path, lastModifiedMs } of io.listFiles(folder, signal)) {
       const name = path.slice(path.lastIndexOf('/') + 1);
       if (pattern.test(name) && lastModifiedMs < olderThan && !used.has(name)) {
         unused.push(path);
@@ -107,7 +106,10 @@ async function usedFiles(
     }
   });
   const specs = new Map(
-    specsFor(metadata).map((spec) => [spec['spec-id'], { ...spec, fields: spec.fields.map((field) => ({ ...field })) }]),
+    specsFor(metadata).map((spec) => [
+      spec['spec-id'],
+      { ...spec, fields: spec.fields.map((field) => ({ ...field })) },
+    ]),
   );
   const deletes = [...manifests.values()].filter(({ content }) => content === ManifestContent.Deletes);
   await mapConcurrent(deletes, concurrency, async (manifest) => {

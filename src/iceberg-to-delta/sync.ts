@@ -100,7 +100,10 @@ class IcebergToDeltaSync {
     assertOriginal(table.properties(), this.source.name);
     const version = table.metadata['format-version'];
     if (version > 3) {
-      throw new XTableError('UNSUPPORTED_FEATURE', `${this.source.name} has Iceberg format version ${version}`);
+      throw new XTableError(
+        'UNSUPPORTED_FEATURE',
+        `${this.source.name} has Iceberg format version ${version}`,
+      );
     }
     return table;
   }
@@ -152,7 +155,10 @@ class IcebergToDeltaSync {
     const dataChange = !onlyRewritten(table, state?.snapshotId);
     const actions = commitActions({ table, delta, version, plan, vectors, dataChange });
     try {
-      await target.create(commitKey(version), Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join('')));
+      await target.create(
+        commitKey(version),
+        Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join('')),
+      );
     } catch (error) {
       if (key !== undefined && error instanceof XTableError) {
         await target.storage.remove?.(key).catch(() => {});

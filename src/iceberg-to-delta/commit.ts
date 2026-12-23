@@ -5,7 +5,7 @@ import { defined } from '../errors.js';
 import { deletesTag } from './deletes.js';
 import type { DeletionVector } from './deletes.js';
 import type { FileLayout, LiveFile } from './files.js';
-import { usesType } from './layout.js';
+import { hasRequiredField, usesType } from './layout.js';
 import { partitionText } from './partitions.js';
 import { fileStatistics } from './statistics.js';
 import { currentSnapshotId, sourceConfiguration, transactions } from './target.js';
@@ -44,6 +44,7 @@ export function commitActions(input: CommitInput): object[] {
       ...(usesType(plan.schema, 'timestamp_ntz') ? ['timestampNtz'] : []),
       ...(usesType(plan.schema, 'variant') ? ['variantType'] : []),
     ],
+    writerFeatures: hasRequiredField(plan.schema) ? ['invariants'] : [],
   });
   const metaData = buildMetadata(input, protocol);
   const keepsMetadata = delta !== undefined && sameMetadata(delta.metadata, metaData);
@@ -67,8 +68,11 @@ export function commitActions(input: CommitInput): object[] {
   ];
 }
 
-/** Keeps files that Iceberg still uses safe from a VACUUM of the Delta table. */
-const keepFiles = 'interval 36500 days';
+/**
+ * Keeps files that Iceberg still uses safe from a VACUUM of the Delta table. The time reaches back to
+ * 1972, so checkpoints leave out the entries of removed files, which carry the time 0.
+ */
+const keepFiles = 'interval 20000 days';
 
 function buildMetadata({ table, delta, plan }: CommitInput, protocol: Protocol): Metadata {
   const { mode, partitionColumns } = plan.layout;
@@ -103,30 +107,53 @@ function sameMetadata(before: Metadata, after: Metadata): boolean {
   return key(before) === key(after);
 }
 
+interface ProtocolNeeds {
+  readonly columnMapping: boolean;
+  /** Features that readers have to know as well. */
+  readonly features: readonly string[];
+  readonly writerFeatures: readonly string[];
+}
+
 /** Adds the features that the table needs now and keeps the ones of earlier versions. */
-function extendProtocol(
-  current: Protocol | undefined,
-  needs: { readonly columnMapping: boolean; readonly features: readonly string[] },
-): Protocol {
+function extendProtocol(current: Protocol | undefined, needs: ProtocolNeeds): Protocol {
   const before = current?.readerFeatures ?? [];
   const hadMapping = before.includes('columnMapping') || current?.minReaderVersion === 2;
   const columnMapping = needs.columnMapping || hadMapping;
-  const features = new Set([...before, ...needs.features]);
-  if (features.size === 0) {
+  const readerFeatures = new Set([...before, ...needs.features]);
+  if (readerFeatures.size === 0) {
     return columnMapping
       ? { minReaderVersion: 2, minWriterVersion: 5 }
       : { minReaderVersion: 1, minWriterVersion: 2 };
   }
   if (columnMapping) {
-    features.add('columnMapping');
+    readerFeatures.add('columnMapping');
   }
-  const names = [...features].sort();
-  return { minReaderVersion: 3, minWriterVersion: 7, readerFeatures: names, writerFeatures: names };
+  const writerFeatures = new Set([
+    ...(current?.writerFeatures ?? []),
+    ...readerFeatures,
+    ...needs.writerFeatures,
+  ]);
+  return {
+    minReaderVersion: 3,
+    minWriterVersion: 7,
+    readerFeatures: [...readerFeatures].sort(),
+    writerFeatures: [...writerFeatures].sort(),
+  };
 }
 
 function sameProtocol(before: Protocol, after: Protocol): boolean {
-  const key = ({ minReaderVersion, minWriterVersion, readerFeatures = [], writerFeatures = [] }: Protocol): string =>
-    JSON.stringify([minReaderVersion, minWriterVersion, [...readerFeatures].sort(), [...writerFeatures].sort()]);
+  const key = ({
+    minReaderVersion,
+    minWriterVersion,
+    readerFeatures = [],
+    writerFeatures = [],
+  }: Protocol): string =>
+    JSON.stringify([
+      minReaderVersion,
+      minWriterVersion,
+      [...readerFeatures].sort(),
+      [...writerFeatures].sort(),
+    ]);
   return key(before) === key(after);
 }
 
@@ -153,7 +180,9 @@ function refreshedFiles({ layout, unchanged }: CommitPlan): object[] {
   return unchanged.flatMap((file) => {
     const active = defined(file.active, 'Delta file');
     const add = addFile(file, layout, active.deletionVector ?? undefined, false);
-    return add.stats === active.stats && sameValues(add.partitionValues, active.partitionValues) ? [] : [{ add }];
+    return add.stats === active.stats && sameValues(add.partitionValues, active.partitionValues)
+      ? []
+      : [{ add }];
   });
 }
 
@@ -172,7 +201,10 @@ function addFile(
   return {
     path,
     partitionValues: Object.fromEntries(
-      partitionColumns.map((field) => [names.get(field.id) ?? field.name, partitionText(field, values.get(field.id))]),
+      partitionColumns.map((field) => [
+        names.get(field.id) ?? field.name,
+        partitionText(field, values.get(field.id)),
+      ]),
     ),
     size: task.file.fileSize,
     modificationTime: task.snapshotTimestamp ?? Date.now(),
@@ -188,7 +220,7 @@ function removeAction(file: AddFile, dataChange: boolean): object {
   return {
     remove: {
       path,
-      deletionTimestamp: Date.now(),
+      deletionTimestamp: 0,
       dataChange,
       extendedFileMetadata: true,
       partitionValues,

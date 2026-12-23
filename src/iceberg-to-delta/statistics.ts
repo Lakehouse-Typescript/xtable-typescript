@@ -22,7 +22,10 @@ export function fileStatistics(
     const hidesNaN = side === 'upper' && isFloating(type) && nanCounts?.get(id) !== 0n;
     return bytes && typeof type === 'string' && !hidesNaN ? decodeBound(type, bytes, side) : undefined;
   };
-  const collect = (level: readonly IcebergField[], valueOf: (field: IcebergField) => unknown): StatisticTree | undefined => {
+  const collect = (
+    level: readonly IcebergField[],
+    valueOf: (field: IcebergField) => unknown,
+  ): StatisticTree | undefined => {
     const tree = Object.fromEntries(
       level.flatMap((field) => {
         const { id, name, type } = field;

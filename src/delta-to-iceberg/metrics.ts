@@ -28,7 +28,12 @@ export function fileMetrics(
   const nullCounts = new Map<number, bigint>();
   const lowerBounds = new Map<number, Uint8Array>();
   const upperBounds = new Map<number, Uint8Array>();
-  const visit = (level: readonly Field[], nulls: StatisticTree, min: StatisticTree, max: StatisticTree): void => {
+  const visit = (
+    level: readonly Field[],
+    nulls: StatisticTree,
+    min: StatisticTree,
+    max: StatisticTree,
+  ): void => {
     for (const { id, name: logicalName, type } of level) {
       const name = names.get(id) ?? logicalName;
       if (typeof type === 'object') {

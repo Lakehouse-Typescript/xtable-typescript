@@ -149,7 +149,11 @@ async function fileSize(path: string): Promise<bigint | undefined> {
 export function deltaStore(table: DeltaLocation): DeltaStore {
   if (typeof table === 'string' || table instanceof URL) {
     const directory = localDirectory(table);
-    return new DeltaStore(new FileStorage(directory, { allowExternalFiles: true }), directory, localLocation(directory));
+    return new DeltaStore(
+      new FileStorage(directory, { allowExternalFiles: true }),
+      directory,
+      localLocation(directory),
+    );
   }
   const { storage, location } = table;
   if (storage instanceof FileStorage) {

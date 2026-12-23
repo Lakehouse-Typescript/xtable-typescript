@@ -17,7 +17,10 @@ export function deletedRows(frame: Uint8Array, expected: bigint, label: string):
   unframeBitmap(frame, label);
   const { cardinality } = decodeDeletionVector(frame);
   if (cardinality !== expected) {
-    throw new XTableError('CORRUPT_DATA', `Expected ${expected} deleted rows in ${label}, found ${cardinality}`);
+    throw new XTableError(
+      'CORRUPT_DATA',
+      `Expected ${expected} deleted rows in ${label}, found ${cardinality}`,
+    );
   }
   return { frame, count: cardinality };
 }

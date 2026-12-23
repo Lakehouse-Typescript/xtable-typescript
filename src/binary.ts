@@ -1,8 +1,7 @@
 import { crc32 } from 'node:zlib';
 import { XTableError } from './errors.js';
 
-const z85Alphabet =
-  '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
+const z85Alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
 
 export function decodeZ85(text: string): Uint8Array {
   const decoded = Buffer.alloc((text.length / 5) * 4);

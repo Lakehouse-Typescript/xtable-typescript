@@ -113,7 +113,9 @@ function encodeTimestamp(text: string, side: 'lower' | 'upper'): Uint8Array | un
 export function encodeUnscaled(value: bigint): Uint8Array {
   const magnitude = value < 0n ? ~value : value;
   const length = Math.floor(magnitude.toString(2).length / 8) + 1;
-  const hex = BigInt.asUintN(length * 8, value).toString(16).padStart(length * 2, '0');
+  const hex = BigInt.asUintN(length * 8, value)
+    .toString(16)
+    .padStart(length * 2, '0');
   return Buffer.from(hex, 'hex');
 }
 
@@ -142,7 +144,9 @@ export function decodeBound(type: string, bytes: Uint8Array, side: 'lower' | 'up
     default: {
       const decimal = decimalType(type);
       return decimal && data.length > 0
-        ? rawNumber(formatDecimal(BigInt.asIntN(data.length * 8, BigInt(`0x${data.toString('hex')}`)), decimal.scale))
+        ? rawNumber(
+            formatDecimal(BigInt.asIntN(data.length * 8, BigInt(`0x${data.toString('hex')}`)), decimal.scale),
+          )
         : undefined;
     }
   }

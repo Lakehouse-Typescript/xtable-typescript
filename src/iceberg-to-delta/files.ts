@@ -104,7 +104,10 @@ export async function planLayout(
       signal?.throwIfAborted();
       const footer = await readFooter(target.fileReader(path, signal), Number(task.file.fileSize), path);
       if (footer.rows !== task.file.recordCount) {
-        throw new XTableError('CORRUPT_DATA', `Expected ${task.file.recordCount} rows in ${path}, found ${footer.rows}`);
+        throw new XTableError(
+          'CORRUPT_DATA',
+          `Expected ${task.file.recordCount} rows in ${path}, found ${footer.rows}`,
+        );
       }
       return locateColumns({ path, footer, mapping, partition: partitionValues(task), partitionIds }, fields);
     });

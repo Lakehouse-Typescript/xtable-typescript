@@ -88,5 +88,7 @@ function childColumns({ children }: StoredColumn): readonly StoredColumn[] {
   if (!group || others.length > 0 || !('repetition' in group) || group.repetition !== 'repeated') {
     return children;
   }
-  return group.children.length === 1 ? group.children.map((column) => ({ ...column, name: 'element' })) : group.children;
+  return group.children.length === 1
+    ? group.children.map((column) => ({ ...column, name: 'element' }))
+    : group.children;
 }

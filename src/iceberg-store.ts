@@ -1,21 +1,30 @@
+import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getIcebergErrorCode } from 'iceberg-typescript';
+import { createMetadata, stringifyIcebergJson } from 'iceberg-typescript/metadata';
 import type { PartitionSpec, SchemaInput } from 'iceberg-typescript/metadata';
-import type { Catalog, RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
+import type { Catalog, RegisterableCatalog, RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
 import { localFileIO } from 'iceberg-typescript/storage';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import { IcebergTable, LocalTable } from 'iceberg-typescript/table';
 import type { FileDelta, RowDeltaOptions } from 'iceberg-typescript/table';
 import { XTableError } from './errors.js';
-import { localDirectory, localLocation } from './locations.js';
+import { joinLocation, localDirectory, localLocation } from './locations.js';
 import type { IcebergLocation } from './types.js';
+
+/**
+ * Folder of the Iceberg table inside of a Delta table. Delta's VACUUM leaves folders alone when their
+ * name starts with an underscore.
+ */
+export const icebergFolder = '_iceberg';
 
 type RestStoreCatalog = Pick<
   RestCatalog,
-  'loadTable' | 'createTable' | 'dropTable' | 'transaction' | 'expireSnapshots'
+  'loadTable' | 'createTable' | 'registerTable' | 'dropTable' | 'transaction' | 'expireSnapshots'
 >;
-type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable' | 'createTable' | 'dropTable'>;
+type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable' | 'createTable' | 'dropTable'> &
+  RegisterableCatalog<LocalTable>;
 
 /** `RestCatalog`, `SQLiteCatalog` or `PostgreSQLCatalog` from `iceberg-typescript`. */
 export type IcebergCatalog = RestStoreCatalog | SqlStoreCatalog;
@@ -25,6 +34,7 @@ export interface TableDefinition {
   readonly partitionSpec: PartitionSpec;
   readonly formatVersion: 2 | 3;
   readonly properties: Record<string, string>;
+  readonly location?: string;
 }
 
 /** Changes that one commit publishes together. */
@@ -38,6 +48,44 @@ export interface TableChange {
   rowDelta(files: FileDelta, options: RowDeltaOptions): Promise<unknown>;
 }
 
+export interface Placement {
+  readonly location?: string;
+  readonly properties: Readonly<Record<string, string>>;
+}
+
+/** A definition for the location of the source, which a catalog may refuse because it holds files. */
+type SharedDefinition = TableDefinition & { readonly location: string };
+
+function isShared(definition: TableDefinition): definition is SharedDefinition {
+  return definition.location !== undefined && definition.properties[metadataPath] !== undefined;
+}
+
+const metadataPath = 'write.metadata.path';
+const dataPath = 'write.data.path';
+
+/** Folder of the metadata files that a writer adds to the table. */
+export function metadataFolder(table: IcebergTable): string {
+  return table.properties()[metadataPath] ?? joinLocation(table.location(), 'metadata');
+}
+
+/** Folder of the data and delete files that a writer adds to the table. */
+export function dataFolder(table: IcebergTable): string {
+  return table.properties()[dataPath] ?? joinLocation(table.location(), 'data');
+}
+
+function catalogPlacement(source: string, location: string | undefined): Placement {
+  if (location !== undefined) {
+    return { location, properties: {} };
+  }
+  return {
+    location: source,
+    properties: {
+      [metadataPath]: joinLocation(source, `${icebergFolder}/metadata`),
+      [dataPath]: joinLocation(source, `${icebergFolder}/data`),
+    },
+  };
+}
+
 export type ChangeWork = (change: TableChange) => Promise<void>;
 
 /** One Iceberg table, wherever its current version is recorded. */
@@ -45,8 +93,10 @@ export interface IcebergStore {
   /** Name of the table for messages. */
   readonly name: string;
   readonly io: WritableFileIO;
-  /** Location that the table must have, when the caller chose one. */
+  /** Location that the table must have, when it is a directory. */
   readonly location: string | undefined;
+  /** Location and folders for a new table that shows the files of `source`. */
+  placement(source: string): Placement;
   load(signal?: AbortSignal): Promise<IcebergTable | undefined>;
   create(definition: TableDefinition, signal?: AbortSignal): Promise<IcebergTable>;
   /** Publishes a change to `table`, or fails with a conflict when the table moved on. */
@@ -61,8 +111,11 @@ export function icebergStore(target: IcebergLocation): IcebergStore {
   if (typeof target === 'string' || target instanceof URL) {
     return new DirectoryStore(localDirectory(target));
   }
-  const { catalog, table, io = localFileIO } = target;
-  return isRestCatalog(catalog) ? new RestStore(catalog, table, io) : new SqlStore(catalog, table, io);
+  const { catalog, table, io = localFileIO, location } = target;
+  const place = (source: string): Placement => catalogPlacement(source, location);
+  return isRestCatalog(catalog)
+    ? new RestStore(catalog, table, io, place)
+    : new SqlStore(catalog, table, io, place);
 }
 
 function isRestCatalog(catalog: IcebergCatalog): catalog is RestStoreCatalog {
@@ -77,6 +130,10 @@ class DirectoryStore implements IcebergStore {
   constructor(readonly directory: string) {
     this.name = directory;
     this.location = localLocation(directory);
+  }
+
+  placement(): Placement {
+    return { properties: {} };
   }
 
   load(): Promise<LocalTable | undefined> {
@@ -108,6 +165,7 @@ class SqlStore implements IcebergStore {
     readonly catalog: SqlStoreCatalog,
     readonly identifier: TableIdentifier,
     readonly io: WritableFileIO,
+    readonly placement: IcebergStore['placement'],
   ) {
     this.name = identifierName(identifier);
   }
@@ -116,7 +174,11 @@ class SqlStore implements IcebergStore {
     return unlessMissing(this.catalog.loadTable(this.identifier, withSignal(signal)));
   }
 
-  create({ schema, ...options }: TableDefinition, signal?: AbortSignal): Promise<LocalTable> {
+  create(definition: TableDefinition, signal?: AbortSignal): Promise<LocalTable> {
+    if (isShared(definition)) {
+      return registering(this.catalog, this.identifier, this.io, definition, signal);
+    }
+    const { schema, ...options } = definition;
     return creating(this.catalog.createTable(this.identifier, schema, { ...options, ...withSignal(signal) }));
   }
 
@@ -141,6 +203,7 @@ class RestStore implements IcebergStore {
     readonly catalog: RestStoreCatalog,
     readonly identifier: TableIdentifier,
     readonly io: WritableFileIO,
+    readonly placement: IcebergStore['placement'],
   ) {
     this.name = identifierName(identifier);
   }
@@ -150,10 +213,19 @@ class RestStore implements IcebergStore {
     return table && this.#open(table.metadataLocation);
   }
 
-  async create({ schema, ...options }: TableDefinition, signal?: AbortSignal): Promise<IcebergTable> {
-    const table = await creating(
-      this.catalog.createTable(this.identifier, schema, { ...options, ...withSignal(signal) }),
-    );
+  async create(definition: TableDefinition, signal?: AbortSignal): Promise<IcebergTable> {
+    const { schema, ...options } = definition;
+    try {
+      const table = await creating(
+        this.catalog.createTable(this.identifier, schema, { ...options, ...withSignal(signal) }),
+      );
+      return await this.#open(table.metadataLocation);
+    } catch (error) {
+      if (!isShared(definition) || getIcebergErrorCode(error) !== 'INVALID_ARGUMENT') {
+        throw error;
+      }
+    }
+    const table = await registering(this.catalog, this.identifier, this.io, definition, signal);
     return this.#open(table.metadataLocation);
   }
 
@@ -261,6 +333,30 @@ async function unlessMissing<Table>(table: Promise<Table>): Promise<Table | unde
   } catch (error) {
     if (getIcebergErrorCode(error) === 'CATALOG_NOT_FOUND') {
       return;
+    }
+    throw error;
+  }
+}
+
+/** Writes the first metadata file of a table and makes the catalog point to it. */
+async function registering<Table>(
+  catalog: {
+    registerTable(id: TableIdentifier, location: string, options?: { signal?: AbortSignal }): Promise<Table>;
+  },
+  identifier: TableIdentifier,
+  io: WritableFileIO,
+  { schema, location, ...options }: SharedDefinition,
+  signal?: AbortSignal,
+): Promise<Table> {
+  const metadata = createMetadata(location, schema, options);
+  const folder = options.properties[metadataPath] ?? joinLocation(location, 'metadata');
+  const path = joinLocation(folder, `00000-${randomUUID()}.metadata.json`);
+  await io.write(path, Buffer.from(stringifyIcebergJson(metadata)), signal);
+  try {
+    return await creating(catalog.registerTable(identifier, path, withSignal(signal)));
+  } catch (error) {
+    if (getIcebergErrorCode(error) === 'INVALID_ARGUMENT' || error instanceof XTableError) {
+      await io.delete(path).catch(() => {});
     }
     throw error;
   }

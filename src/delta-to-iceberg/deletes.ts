@@ -9,7 +9,7 @@ import { defined } from '../errors.js';
 import { joinLocation } from '../locations.js';
 import type { DeletedRows } from '../deletion-vectors.js';
 
-/** Files that this package adds below the `data` folder of a table start with this name. */
+/** Files that this package adds to the data folder of a table start with this name. */
 export const deleteFilePrefix = 'xtable-';
 
 // Reserved field IDs from the Iceberg specification.
@@ -26,7 +26,7 @@ export interface FileDeletes {
 
 export interface DeleteWriter {
   readonly io: WritableFileIO;
-  readonly location: string;
+  readonly folder: string;
   readonly formatVersion: number;
   readonly concurrency: number;
   readonly signal: AbortSignal | undefined;
@@ -47,7 +47,7 @@ export async function writeDeletes(
 
 async function writeVectors(
   files: readonly FileDeletes[],
-  { io, location, signal }: DeleteWriter,
+  { io, folder, signal }: DeleteWriter,
 ): Promise<DeleteFileDescriptor[]> {
   const puffin = encodePuffin(
     files.map(({ path, rows }) => ({
@@ -59,7 +59,7 @@ async function writeVectors(
       properties: { 'referenced-data-file': path, cardinality: String(rows.count) },
     })),
   );
-  const path = deleteLocation(location, 'puffin');
+  const path = deleteLocation(folder, 'puffin');
   await io.write(path, puffin.bytes, signal);
   return files.map((file, index) => {
     const blob = defined(puffin.blobs[index], 'deletion vector blob');
@@ -80,7 +80,7 @@ async function writeVectors(
 
 async function writePositions(
   { path: dataFile, partition, specId, rows }: FileDeletes,
-  { io, location, signal }: DeleteWriter,
+  { io, folder, signal }: DeleteWriter,
 ): Promise<DeleteFileDescriptor> {
   const positions = Array.from(decodeDeletionVector(rows.frame).positions(), (position) => ({
     file_path: dataFile,
@@ -88,7 +88,7 @@ async function writePositions(
   }));
   const schema = { type: 'struct', 'schema-id': 0, fields: [filePathField, positionField] } as const;
   const bytes = encodeParquet(schema, positions, {}, true);
-  const path = deleteLocation(location, 'deletes.parquet');
+  const path = deleteLocation(folder, 'deletes.parquet');
   await io.write(path, bytes, signal);
   return {
     content: FileContent.PositionDeletes,
@@ -102,6 +102,6 @@ async function writePositions(
   };
 }
 
-function deleteLocation(location: string, extension: string): string {
-  return joinLocation(location, `data/${deleteFilePrefix}${randomUUID()}.${extension}`);
+function deleteLocation(folder: string, extension: string): string {
+  return joinLocation(folder, `${deleteFilePrefix}${randomUUID()}.${extension}`);
 }

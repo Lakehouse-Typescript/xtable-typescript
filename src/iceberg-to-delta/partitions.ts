@@ -50,7 +50,8 @@ export function choosePartitionColumns(
 export function samePartitions(delta: DeltaTable, columns: readonly IcebergField[]): boolean {
   const { partitionColumns } = delta.metadata;
   return (
-    partitionColumns.length === columns.length && columns.every(({ name }, index) => name === partitionColumns[index])
+    partitionColumns.length === columns.length &&
+    columns.every(({ name }, index) => name === partitionColumns[index])
   );
 }
 

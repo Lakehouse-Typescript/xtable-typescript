@@ -17,6 +17,11 @@ export type DeltaLocation = string | URL | DeltaStorageLocation;
 export interface IcebergCatalogTable {
   readonly catalog: IcebergCatalog;
   readonly table: TableIdentifier;
+  /**
+   * Location for a new table. Defaults to the Delta table, with the metadata in its `_iceberg` folder,
+   * because many catalogs only give access to files below the location of a table.
+   */
+  readonly location?: string;
   /** Reads and writes the files of the table. Local files need no adapter. */
   readonly io?: WritableFileIO;
 }

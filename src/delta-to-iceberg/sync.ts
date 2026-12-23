@@ -3,7 +3,7 @@ import type { DeltaTable } from 'delta-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { XTableError, defined, getXTableErrorCode } from '../errors.js';
-import { icebergStore } from '../iceberg-store.js';
+import { dataFolder, icebergFolder, icebergStore } from '../iceberg-store.js';
 import type { IcebergStore, TableChange } from '../iceberg-store.js';
 import { pathWithin } from '../locations.js';
 import { parseInterval } from '../intervals.js';
@@ -70,10 +70,8 @@ export async function syncDeltaToIceberg(
   const source = deltaStore(delta);
   const store = icebergStore(options.target ?? defaultTarget(source));
   assertSeparate(source, store);
-  if (options.rebuild) {
-    await discardTarget(store, settings);
-  }
-  return retryConflicts(settings.signal, () => new DeltaToIcebergSync(source, store, settings).run());
+  const sync = new DeltaToIcebergSync(source, store, settings);
+  return retryConflicts(settings.signal, () => sync.run());
 }
 
 function checkOptions(options: DeltaToIcebergOptions): Settings {
@@ -91,8 +89,7 @@ function defaultTarget({ directory }: DeltaStore): string {
   if (directory === undefined) {
     throw new XTableError('INVALID_ARGUMENT', 'A Delta table in object storage needs a catalog target');
   }
-  // Delta's VACUUM leaves folders alone when their name starts with an underscore.
-  return join(directory, '_iceberg');
+  return join(directory, icebergFolder);
 }
 
 /** Refuses a target directory where one table would delete files of the other. */
@@ -110,17 +107,6 @@ function assertSeparate(source: DeltaStore, store: IcebergStore): void {
   }
 }
 
-async function discardTarget(store: IcebergStore, { dryRun, signal }: Settings): Promise<void> {
-  const table = await store.load(signal);
-  if (table) {
-    // Only a table that a sync made can be made again.
-    readTargetState(table, store);
-    if (!dryRun) {
-      await store.drop(signal);
-    }
-  }
-}
-
 interface SyncPlan {
   readonly schema: SchemaPlan;
   readonly formatVersion: 2 | 3;
@@ -133,17 +119,25 @@ interface SyncPlan {
 }
 
 class DeltaToIcebergSync {
+  #rebuild: boolean;
+
   constructor(
     readonly source: DeltaStore,
     readonly store: IcebergStore,
     readonly settings: Settings,
-  ) {}
+  ) {
+    this.#rebuild = settings.rebuild ?? false;
+  }
 
   async run(): Promise<DeltaToIcebergResult> {
-    const { dryRun, rebuild, signal } = this.settings;
+    const { dryRun, signal } = this.settings;
     // The target loads first, so the Delta version can only be the same or newer.
     const loaded = await this.store.load(signal);
-    const table = dryRun && rebuild ? undefined : loaded;
+    const table = this.#rebuild ? undefined : loaded;
+    if (loaded && this.#rebuild) {
+      // Only a table that a sync made can be made again.
+      readTargetState(loaded, this.store);
+    }
     const delta = await this.source.open();
     assertOriginal(delta.metadata.configuration, this.source.location);
     const state = table && (await this.#checkTarget(table, delta));
@@ -160,6 +154,10 @@ class DeltaToIcebergSync {
     const status = state?.sourceVersion === undefined ? 'created' : 'updated';
     if (dryRun) {
       return result(status, delta, table, plan);
+    }
+    if (loaded && this.#rebuild) {
+      await this.store.drop(signal);
+      this.#rebuild = false;
     }
     const base = table ?? (await this.#create(delta, plan));
     const committed = await this.#commit(delta, base, plan);
@@ -217,7 +215,11 @@ class DeltaToIcebergSync {
     };
   }
 
-  async #prepare(files: FilePlan, schema: SchemaPlan, table: IcebergTable | undefined): Promise<PreparedFiles> {
+  async #prepare(
+    files: FilePlan,
+    schema: SchemaPlan,
+    table: IcebergTable | undefined,
+  ): Promise<PreparedFiles> {
     try {
       const prepared = await prepareFiles(this.source, files.added, schema, this.settings);
       if (schema.replaced) {
@@ -253,8 +255,10 @@ class DeltaToIcebergSync {
   }
 
   #create(delta: DeltaTable, { schema, formatVersion }: SyncPlan): Promise<IcebergTable> {
+    const { properties, ...placement } = this.store.placement(this.source.location);
     return this.store.create(
       {
+        ...placement,
         schema: icebergSchema(schema),
         partitionSpec: {
           'spec-id': 0,
@@ -266,7 +270,11 @@ class DeltaToIcebergSync {
           })),
         },
         formatVersion,
-        properties: { ...creationProperties(delta), [nameMappingProperty]: JSON.stringify(schema.mapping) },
+        properties: {
+          ...properties,
+          ...creationProperties(delta),
+          [nameMappingProperty]: JSON.stringify(schema.mapping),
+        },
       },
       this.settings.signal,
     );
@@ -312,7 +320,7 @@ class DeltaToIcebergSync {
         specId,
         rows,
       })),
-      { ...this.settings, io: this.store.io, location: table.location(), formatVersion },
+      { ...this.settings, io: this.store.io, folder: dataFolder(table), formatVersion },
     );
     written.push(...new Set(addDeleteFiles.map(({ path }) => path)));
     const { first, then } = planRemovals(plan);
@@ -320,7 +328,9 @@ class DeltaToIcebergSync {
     await this.#rowDelta(
       change,
       {
-        addDataFiles: added.map((file) => describeFile(file, filePartition(schema, specFields, file.add), specId)),
+        addDataFiles: added.map((file) =>
+          describeFile(file, filePartition(schema, specFields, file.add), specId),
+        ),
         addDeleteFiles,
         ...then,
       },

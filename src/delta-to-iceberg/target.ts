@@ -93,7 +93,11 @@ function currentId(table: IcebergTable): string {
  * Tells whether the Iceberg table was made from this Delta table. Replacing a Delta table can give
  * it a new ID, but the version of the last sync still carries the old one.
  */
-export async function assertSameSource(delta: DeltaTable, state: TargetState, store: IcebergStore): Promise<void> {
+export async function assertSameSource(
+  delta: DeltaTable,
+  state: TargetState,
+  store: IcebergStore,
+): Promise<void> {
   if (state.sourceId === delta.metadata.id) {
     return;
   }

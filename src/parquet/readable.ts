@@ -72,7 +72,11 @@ export abstract class ColumnCheck {
     }
   }
 
-  #list(type: Extract<IcebergFieldType, { readonly type: 'list' }>, node: ParquetNode, path: readonly string[]): void {
+  #list(
+    type: Extract<IcebergFieldType, { readonly type: 'list' }>,
+    node: ParquetNode,
+    path: readonly string[],
+  ): void {
     const [repeated, ...rest] = node.children;
     if (node.annotation?.kind !== 'list' || repeated?.repetition !== 'repeated' || rest.length > 0) {
       throw this.problem(path, `the file stores ${describe(node)}, expected a list`);
@@ -82,7 +86,11 @@ export abstract class ColumnCheck {
     this.#value(type.element, element, [...path, 'element']);
   }
 
-  #map(type: Extract<IcebergFieldType, { readonly type: 'map' }>, node: ParquetNode, path: readonly string[]): void {
+  #map(
+    type: Extract<IcebergFieldType, { readonly type: 'map' }>,
+    node: ParquetNode,
+    path: readonly string[],
+  ): void {
     const [entries] = node.children;
     const [key, value] = entries?.children ?? [];
     if (node.annotation?.kind !== 'map' || entries?.repetition !== 'repeated' || !key || !value) {

@@ -43,10 +43,14 @@ export async function readDeletedRows(
 ): Promise<ReadonlyMap<string, DeletedRows>> {
   const isVector = ({ deletes: [first, ...others] }: FileScanTask): boolean =>
     first?.file.format === 'PUFFIN' && others.length === 0;
-  const vectors = await mapConcurrent(tasks.filter(isVector), options.concurrency, async ({ file, deletes }) => {
-    const vector = defined(deletes[0], 'deletion vector').file;
-    return [file.path, await readIcebergVector(vector, options.io, options.signal)] as const;
-  });
+  const vectors = await mapConcurrent(
+    tasks.filter(isVector),
+    options.concurrency,
+    async ({ file, deletes }) => {
+      const vector = defined(deletes[0], 'deletion vector').file;
+      return [file.path, await readIcebergVector(vector, options.io, options.signal)] as const;
+    },
+  );
   const scanned = await scanDeletedRows(
     table,
     tasks.filter((task) => !isVector(task)),
@@ -121,6 +125,9 @@ export async function writeVectors(
     offset += frame.length;
   }
   const key = vectorPath(reference);
-  await target.create(key, Buffer.concat([Uint8Array.of(formatVersion), ...filled.map(([, { frame }]) => frame)]));
+  await target.create(
+    key,
+    Buffer.concat([Uint8Array.of(formatVersion), ...filled.map(([, { frame }]) => frame)]),
+  );
   return { key, vectors };
 }

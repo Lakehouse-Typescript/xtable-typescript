@@ -16,7 +16,11 @@ const defaultLogRetention = 30 * day;
  * Writes a checkpoint every few versions and removes what expired from the log. The sync is already
  * published, so a failure becomes a warning.
  */
-export async function maintainLog(target: DeltaStore, version: bigint, options: ReadOptions): Promise<string[]> {
+export async function maintainLog(
+  target: DeltaStore,
+  version: bigint,
+  options: ReadOptions,
+): Promise<string[]> {
   if (version === 0n || version % checkpointInterval !== 0n) {
     return [];
   }
@@ -30,14 +34,21 @@ export async function maintainLog(target: DeltaStore, version: bigint, options: 
     return [];
   } catch (error) {
     options.signal?.throwIfAborted();
-    return [`The checkpoint after version ${version} failed: ${error instanceof Error ? error.message : String(error)}`];
+    return [
+      `The checkpoint after version ${version} failed: ${error instanceof Error ? error.message : String(error)}`,
+    ];
   }
 }
 
 /** Deletes vector files that no version in the log retention period uses. */
-async function removeUnusedVectors(target: DeltaStore, table: DeltaTable, options: ReadOptions): Promise<void> {
+async function removeUnusedVectors(
+  target: DeltaStore,
+  table: DeltaTable,
+  options: ReadOptions,
+): Promise<void> {
   const { storage } = target;
-  const retention = parseInterval(table.metadata.configuration['delta.logRetentionDuration']) ?? defaultLogRetention;
+  const retention =
+    parseInterval(table.metadata.configuration['delta.logRetentionDuration']) ?? defaultLogRetention;
   const oldest = Date.now() - retention;
   const entries = await (storage.listWithModificationTimes?.(vectorFolder) ?? storage.list(vectorFolder));
   const used = vectorNames(table);
@@ -50,7 +61,11 @@ async function removeUnusedVectors(target: DeltaStore, table: DeltaTable, option
   }
   const usedBefore = await namesAt(table, oldest);
   const expired = usedBefore ? unused.filter(({ name }) => !usedBefore.has(name)) : [];
-  await mapConcurrent(expired, options.concurrency, ({ name }) => storage.remove?.(`${vectorFolder}/${name}`) ?? Promise.resolve());
+  await mapConcurrent(
+    expired,
+    options.concurrency,
+    ({ name }) => storage.remove?.(`${vectorFolder}/${name}`) ?? Promise.resolve(),
+  );
 }
 
 async function namesAt(table: DeltaTable, timestamp: number): Promise<ReadonlySet<string> | undefined> {
@@ -66,6 +81,10 @@ async function namesAt(table: DeltaTable, timestamp: number): Promise<ReadonlySe
 
 function vectorNames(table: DeltaTable): ReadonlySet<string> {
   return new Set(
-    table.files().flatMap(({ deletionVector }) => (deletionVector ? [basename(vectorPath(deletionVector.pathOrInlineDv))] : [])),
+    table
+      .files()
+      .flatMap(({ deletionVector }) =>
+        deletionVector ? [basename(vectorPath(deletionVector.pathOrInlineDv))] : [],
+      ),
   );
 }

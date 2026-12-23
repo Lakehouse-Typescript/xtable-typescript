@@ -76,7 +76,9 @@ export class ThriftReader {
     if (end > this.bytes.length) {
       throw invalid();
     }
-    const text = Buffer.from(this.bytes.buffer, this.bytes.byteOffset + this.#offset, length).toString('utf8');
+    const text = Buffer.from(this.bytes.buffer, this.bytes.byteOffset + this.#offset, length).toString(
+      'utf8',
+    );
     this.#offset = end;
     return text;
   }

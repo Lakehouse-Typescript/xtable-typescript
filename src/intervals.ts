@@ -9,7 +9,13 @@ const units: Readonly<Record<string, number>> = {
 
 /** Reads a Delta duration such as `interval 1 week` as milliseconds. */
 export function parseInterval(text: string | undefined): number | undefined {
-  const parts = [...(text ?? '').trim().toLowerCase().replace(/^interval\s+/, '').matchAll(/(\S+)\s+([a-z]+?)s?(?=\s|$)/g)];
+  const parts = [
+    ...(text ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^interval\s+/, '')
+      .matchAll(/(\S+)\s+([a-z]+?)s?(?=\s|$)/g),
+  ];
   const total = parts.reduce((sum, [, amount, unit = '']) => sum + Number(amount) * (units[unit] ?? NaN), 0);
   return parts.length > 0 && Number.isFinite(total) && total >= 0 ? total : undefined;
 }

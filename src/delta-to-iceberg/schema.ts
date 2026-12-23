@@ -55,7 +55,12 @@ export function planSchema(
     if (field.type === 'binary' || field.type === 'variant') {
       throw new XTableError('UNSUPPORTED_FEATURE', `Partition column ${column} has type ${field.type}`);
     }
-    return { id: field.id, name: column, type: field.type, storageName: storageNames.get(field.id) ?? column };
+    return {
+      id: field.id,
+      name: column,
+      type: field.type,
+      storageName: storageNames.get(field.id) ?? column,
+    };
   });
   return {
     fields,
@@ -202,7 +207,12 @@ class SchemaPlanner {
     return { field, mapping };
   }
 
-  #type(type: DeltaType, previous: IcebergFieldType | undefined, path: string, nested: NestedIds): PlannedType {
+  #type(
+    type: DeltaType,
+    previous: IcebergFieldType | undefined,
+    path: string,
+    nested: NestedIds,
+  ): PlannedType {
     if (typeof type === 'string') {
       return { type: primitiveType(type, path, this.#formatVersion), mapping: [] };
     }
@@ -215,7 +225,12 @@ class SchemaPlanner {
       : this.#map(type, previous, path, nested);
   }
 
-  #list(type: DeltaArray, previous: IcebergFieldType | undefined, path: string, nested: NestedIds): PlannedType {
+  #list(
+    type: DeltaArray,
+    previous: IcebergFieldType | undefined,
+    path: string,
+    nested: NestedIds,
+  ): PlannedType {
     const before = isType(previous, 'list') ? previous : undefined;
     const list: IcebergType = { type: 'list', 'element-id': 0, element: 'string', 'element-required': false };
     const element = this.#entry('element', before?.['element-id'], path, nested, (id) => {
@@ -350,9 +365,7 @@ function promotes(before: string, after: string): boolean {
     return from.scale === to.scale && from.precision <= to.precision;
   }
   return (
-    before === after ||
-    (before === 'int' && after === 'long') ||
-    (before === 'float' && after === 'double')
+    before === after || (before === 'int' && after === 'long') || (before === 'float' && after === 'double')
   );
 }
 
@@ -361,7 +374,9 @@ export function sameFields(left: readonly IcebergField[], right: readonly Iceber
 }
 
 function fieldsKey(fields: readonly IcebergField[]): string {
-  return JSON.stringify(fields.map(({ id, name, required, type, doc }) => [id, name, required, typeKey(type), doc]));
+  return JSON.stringify(
+    fields.map(({ id, name, required, type, doc }) => [id, name, required, typeKey(type), doc]),
+  );
 }
 
 function typeKey(type: IcebergFieldType): unknown {
@@ -375,7 +390,14 @@ function typeKey(type: IcebergFieldType): unknown {
     return ['list', type['element-id'], type['element-required'], typeKey(type.element)];
   }
   if (isType(type, 'map')) {
-    return ['map', type['key-id'], typeKey(type.key), type['value-id'], type['value-required'], typeKey(type.value)];
+    return [
+      'map',
+      type['key-id'],
+      typeKey(type.key),
+      type['value-id'],
+      type['value-required'],
+      typeKey(type.value),
+    ];
   }
   return JSON.stringify(type);
 }

@@ -53,7 +53,10 @@ class LayoutChooser {
       const [only, ...others] = stored.get(field.id) ?? [];
       const free = only ?? (used.has(field.name.toLowerCase()) ? undefined : field.name);
       const unique =
-        free !== undefined && others.length === 0 && !taken.has(free.toLowerCase()) && !this.#isTaken(field, free);
+        free !== undefined &&
+        others.length === 0 &&
+        !taken.has(free.toLowerCase()) &&
+        !this.#isTaken(field, free);
       this.stable &&= unique || only === undefined;
       const name = unique ? free : `col-${field.id}`;
       taken.add(name.toLowerCase());
@@ -83,7 +86,11 @@ function fileMatches({ names, siblings }: FileColumns, id: number, name: string)
 }
 
 /** Tells whether a new file fits a layout that was chosen without it. */
-export function fitsLayout(fields: readonly IcebergField[], { mode, names }: ColumnLayout, file: FileColumns): boolean {
+export function fitsLayout(
+  fields: readonly IcebergField[],
+  { mode, names }: ColumnLayout,
+  file: FileColumns,
+): boolean {
   return mode === 'id'
     ? file.hasIds
     : allFields(fields).every(({ id, name }) => fileMatches(file, id, names.get(id) ?? name));
@@ -220,5 +227,20 @@ export function usesType(type: DeltaType, name: string): boolean {
       return usesType(type.elementType, name);
     default:
       return usesType(type.keyType, name) || usesType(type.valueType, name);
+  }
+}
+
+/** Tells whether the schema has a NOT NULL column, which Delta checks as an invariant. */
+export function hasRequiredField(type: DeltaType): boolean {
+  if (typeof type === 'string') {
+    return false;
+  }
+  switch (type.type) {
+    case 'struct':
+      return type.fields.some((field) => !field.nullable || hasRequiredField(field.type));
+    case 'array':
+      return hasRequiredField(type.elementType);
+    default:
+      return hasRequiredField(type.keyType) || hasRequiredField(type.valueType);
   }
 }

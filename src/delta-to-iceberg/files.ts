@@ -92,7 +92,13 @@ export async function prepareFiles(
     const readable = checkReadable(footer, file.location, schema);
     int96 += readable.int96 ? 1 : 0;
     mapping = ignoreOtherColumns(mapping, footer.columns);
-    const metrics = fileMetrics(file.add, footer.rows, statisticFields, schema.storageNames, readable.floatIds);
+    const metrics = fileMetrics(
+      file.add,
+      footer.rows,
+      statisticFields,
+      schema.storageNames,
+      readable.floatIds,
+    );
     return { ...file, rows: footer.rows, metrics };
   });
   return { files: prepared, int96, mapping };
@@ -155,7 +161,9 @@ export async function planDeletes(
   const changed = kept.filter(({ add, task }) => Boolean(add.deletionVector) !== task.deletes.length > 0);
   const candidates = kept.filter(({ add, task }) => add.deletionVector && task.deletes.length > 0);
   if (candidates.length > 0) {
-    const before = new Map((await synced())?.files().map((file) => [file.path, vectorKey(file.deletionVector)]));
+    const before = new Map(
+      (await synced())?.files().map((file) => [file.path, vectorKey(file.deletionVector)]),
+    );
     changed.push(...candidates.filter(({ add }) => before.get(add.path) !== vectorKey(add.deletionVector)));
   }
   const read = async (files: readonly SourceFile[]) => {
