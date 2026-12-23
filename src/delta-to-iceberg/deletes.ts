@@ -7,7 +7,7 @@ import type { DeleteFileDescriptor } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
 import { defined } from '../errors.js';
 import { joinLocation } from '../locations.js';
-import type { DeletedRows } from './vectors.js';
+import type { DeletedRows } from '../deletion-vectors.js';
 
 /** Files that this package adds below the `data` folder of a table start with this name. */
 export const deleteFilePrefix = 'xtable-';

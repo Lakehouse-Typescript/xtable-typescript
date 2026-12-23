@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import type { DeltaTable } from 'delta-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
-import type { DeleteFileReference, IcebergTable } from 'iceberg-typescript/table';
+import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { XTableError, defined, getXTableErrorCode } from '../errors.js';
 import { icebergStore } from '../iceberg-store.js';
 import type { IcebergStore, TableChange } from '../iceberg-store.js';
@@ -14,7 +14,7 @@ import type { Checked } from '../options.js';
 import type { DeltaLocation, FileChanges, IcebergLocation, SyncOptions, SyncStatus } from '../types.js';
 import { writeDeletes } from './deletes.js';
 import { describeFile, filePartition, planDeletes, planFiles, prepareFiles } from './files.js';
-import type { DeletePlan, FilePlan, PreparedFile, SpecFields } from './files.js';
+import type { DeletePlan, FilePlan, PreparedFile, PreparedFiles, SpecFields } from './files.js';
 import { trimHistory } from './history.js';
 import { planSchema, sameFields } from './schema.js';
 import type { SchemaPlan } from './schema.js';
@@ -193,25 +193,47 @@ class DeltaToIcebergSync {
     const schema = planSchema(delta, existing, formatVersion);
     const repartitioned = table !== undefined && !partitionsMatch(table, schema);
     const files = await planFiles(this.source, delta, table, repartitioned);
-    const prepared = await prepareFiles(this.source, files.added, schema, this.settings);
-    if (schema.replaced) {
-      await prepareFiles(this.source, files.kept, schema, this.settings);
-    }
     const synced = () =>
       state?.rewritten ? Promise.resolve(undefined) : versionIfPresent(delta, state?.sourceVersion);
+    const deletes = await planDeletes(this.source, files, synced, {
+      ...this.settings,
+      formatVersion,
+      io: this.store.io,
+    });
+    const added = [...files.added, ...deletes.restored];
+    const prepared = await this.#prepare({ ...files, added }, schema, table);
     return {
-      schema,
+      schema: { ...schema, mapping: prepared.mapping },
       formatVersion,
       repartitioned,
       schemaChanged: table !== undefined && !sameFields(table.schema.fields, schema.fields),
       files,
       added: prepared.files,
-      deletes: await planDeletes(this.source, files, synced, this.settings),
+      deletes,
       warnings:
         prepared.int96 > 0
           ? [`${prepared.int96} files store INT96 timestamps, which some Iceberg readers do not support`]
           : [],
     };
+  }
+
+  async #prepare(files: FilePlan, schema: SchemaPlan, table: IcebergTable | undefined): Promise<PreparedFiles> {
+    try {
+      const prepared = await prepareFiles(this.source, files.added, schema, this.settings);
+      if (schema.replaced) {
+        await prepareFiles(this.source, files.kept, schema, this.settings);
+      }
+      return prepared;
+    } catch (error) {
+      if (table && schema.renumbered && getXTableErrorCode(error) === 'UNREADABLE_FILE') {
+        throw new XTableError(
+          'TARGET_MISMATCH',
+          `${this.store.name} has other field IDs than Delta. Sync with the rebuild option to build it again`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
   }
 
   #formatVersion(delta: DeltaTable, table: IcebergTable | undefined): 2 | 3 {
@@ -273,9 +295,10 @@ class DeltaToIcebergSync {
   async #applyFiles(
     change: TableChange,
     delta: DeltaTable,
-    { schema, formatVersion, files, added, deletes }: SyncPlan,
+    plan: SyncPlan,
     written: string[],
   ): Promise<void> {
+    const { schema, formatVersion, added, deletes } = plan;
     const { table } = change;
     const spec = table.spec();
     const specId = spec['spec-id'];
@@ -289,22 +312,30 @@ class DeltaToIcebergSync {
         specId,
         rows,
       })),
-      { io: this.store.io, location: table.location(), formatVersion, ...this.settings },
+      { ...this.settings, io: this.store.io, location: table.location(), formatVersion },
     );
     written.push(...new Set(addDeleteFiles.map(({ path }) => path)));
-    const changes = {
-      addDataFiles: added.map((file) => describeFile(file, filePartition(schema, specFields, file.add), specId)),
-      removeDataFiles: files.removed,
-      addDeleteFiles,
-      removeDeleteFiles: deletes.removed.map(deleteReference),
-    };
-    if (Object.values(changes).some((list) => list.length > 0)) {
-      await change.rowDelta(changes, {
-        expectedSnapshotId: table.currentSnapshot()?.['snapshot-id'] ?? null,
+    const { first, then } = planRemovals(plan);
+    await this.#rowDelta(change, first, { 'xtable.partial': 'true' });
+    await this.#rowDelta(
+      change,
+      {
+        addDataFiles: added.map((file) => describeFile(file, filePartition(schema, specFields, file.add), specId)),
+        addDeleteFiles,
+        ...then,
+      },
+      snapshotSummary(delta),
+    );
+  }
+
+  async #rowDelta(change: TableChange, files: FileDelta, summary: Record<string, string>): Promise<void> {
+    if (Object.values(files).some((list) => list.length > 0)) {
+      await change.rowDelta(files, {
+        expectedSnapshotId: change.table.currentSnapshot()?.['snapshot-id'] ?? null,
         retries: 0,
         trustFileMetadata: true,
         allowMissingWriteDefaults: true,
-        snapshotSummary: snapshotSummary(delta),
+        snapshotSummary: summary,
       });
     }
   }
@@ -352,10 +383,46 @@ async function applyLayout(change: TableChange, plan: SyncPlan): Promise<void> {
   }
 }
 
-function deleteReference({ path, format, contentOffset }: DeletePlan['removed'][number]): DeleteFileReference {
-  return format === 'PUFFIN'
-    ? { path, contentOffset: defined(contentOffset, `blob offset of ${path}`) }
-    : path;
+type Removals = Required<Pick<FileDelta, 'removeDataFiles' | 'removeDeleteFiles'>>;
+
+/**
+ * Iceberg cannot remove and add the same data file in one snapshot. Files that come back with other
+ * rows or another partition leave in a snapshot of their own, inside of the same commit.
+ */
+function planRemovals({ files, deletes, added }: SyncPlan): { first: Removals; then: Removals } {
+  const locations = new Set(added.map(({ location }) => location));
+  const returning = files.removed.some(({ file }) => locations.has(file.path)) ? files.removed : [];
+  const leaving = returning.length > 0 ? [] : files.removed;
+  const restored = new Set(deletes.restored.map(({ task }) => task));
+  const firstTasks = [...returning, ...restored];
+  const first = {
+    removeDataFiles: firstTasks.map(({ file }) => file.path),
+    removeDeleteFiles: deleteReferences(firstTasks),
+  };
+  const done = new Set(first.removeDeleteFiles.map(referenceKey));
+  const outdated = deletes.outdated.filter((task) => !restored.has(task));
+  return {
+    first,
+    then: {
+      removeDataFiles: leaving.map(({ file }) => file.path),
+      removeDeleteFiles: deleteReferences([...leaving, ...outdated]).filter(
+        (reference) => !done.has(referenceKey(reference)),
+      ),
+    },
+  };
+}
+
+function deleteReferences(tasks: readonly FileScanTask[]): DeleteFileReference[] {
+  const references = tasks.flatMap(({ deletes }) =>
+    deletes.map(({ file: { path, format, contentOffset } }) =>
+      format === 'PUFFIN' ? { path, contentOffset: defined(contentOffset, `blob offset of ${path}`) } : path,
+    ),
+  );
+  return [...new Map(references.map((reference) => [referenceKey(reference), reference])).values()];
+}
+
+function referenceKey(reference: DeleteFileReference): string {
+  return typeof reference === 'string' ? reference : `${reference.path}#${String(reference.contentOffset)}`;
 }
 
 function result(
@@ -370,7 +437,7 @@ function result(
     snapshotId: table?.currentSnapshot()?.['snapshot-id'],
     formatVersion: plan.formatVersion,
     metadataLocation: table?.metadataLocation,
-    filesAdded: plan.added?.length ?? 0,
+    filesAdded: plan.files?.added.length ?? 0,
     filesRemoved: plan.files?.removed.length ?? 0,
     deletesUpdated: plan.deletes?.filesChanged ?? 0,
     schemaChanged: plan.schemaChanged ?? false,

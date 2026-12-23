@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { AddFile } from 'delta-typescript';
-import { decodeDeletionVector, encodeDeletionVector } from 'iceberg-typescript/puffin';
+import { encodeDeletionVector } from 'iceberg-typescript/puffin';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { FileScanTask, IcebergTable } from 'iceberg-typescript/table';
-import { unframeBitmap, vectorPath, vectorReference } from '../binary.js';
+import { vectorPath, vectorReference } from '../binary.js';
 import { mapConcurrent } from '../concurrency.js';
+import { readIcebergVector } from '../deletion-vectors.js';
+import type { DeletedRows } from '../deletion-vectors.js';
 import type { DeltaStore } from '../delta-store.js';
-import { XTableError, defined } from '../errors.js';
+import { defined } from '../errors.js';
 
 export type DeletionVector = NonNullable<AddFile['deletionVector']>;
 
@@ -19,20 +21,12 @@ export const deletesTag = 'xtable.iceberg.deletes';
  */
 export const vectorFolder = '_xtable';
 
-type DeleteFile = FileScanTask['deletes'][number]['file'];
-
 export function deletesKey({ deletes }: Pick<FileScanTask, 'deletes'>): string | undefined {
   if (deletes.length === 0) {
     return;
   }
   const names = deletes.map(({ file }) => `${file.path}#${file.contentOffset ?? ''}`).sort();
   return createHash('sha256').update(names.join('\n')).digest('base64url').slice(0, 27);
-}
-
-/** Deleted row positions of one data file in the frame that both formats store. */
-export interface DeletedRows {
-  readonly frame: Uint8Array;
-  readonly count: bigint;
 }
 
 export interface DeleteReadOptions {
@@ -51,7 +45,7 @@ export async function readDeletedRows(
     first?.file.format === 'PUFFIN' && others.length === 0;
   const vectors = await mapConcurrent(tasks.filter(isVector), options.concurrency, async ({ file, deletes }) => {
     const vector = defined(deletes[0], 'deletion vector').file;
-    return [file.path, await readVector(vector, options)] as const;
+    return [file.path, await readIcebergVector(vector, options.io, options.signal)] as const;
   });
   const scanned = await scanDeletedRows(
     table,
@@ -59,23 +53,6 @@ export async function readDeletedRows(
     options.signal,
   );
   return new Map([...vectors, ...scanned]);
-}
-
-async function readVector(vector: DeleteFile, { io, signal }: DeleteReadOptions): Promise<DeletedRows> {
-  const offset = Number(defined(vector.contentOffset, `blob offset in ${vector.path}`));
-  const length = Number(defined(vector.contentSize, `blob size in ${vector.path}`));
-  const frame = io.readRange
-    ? await io.readRange(vector.path, BigInt(offset), length, vector.fileSize, signal)
-    : (await io.read(vector.path, signal)).subarray(offset, offset + length);
-  unframeBitmap(frame, vector.path);
-  const { cardinality } = decodeDeletionVector(frame);
-  if (cardinality !== vector.recordCount) {
-    throw new XTableError(
-      'CORRUPT_DATA',
-      `Expected ${vector.recordCount} deleted rows in ${vector.path}, found ${cardinality}`,
-    );
-  }
-  return { frame, count: cardinality };
 }
 
 /** Finds rows that position and equality deletes remove: the ones that a scan leaves out. */

@@ -1,16 +1,11 @@
 import type { AddFile } from 'delta-typescript';
-import { decodeDeletionVector } from 'iceberg-typescript/puffin';
-import { checkBitmapMagic, decodeZ85, frameBitmap, unframeBitmap, vectorPath } from '../binary.js';
+import { checkBitmapMagic, decodeZ85, frameBitmap, vectorPath } from '../binary.js';
+import { deletedRows } from '../deletion-vectors.js';
+import type { DeletedRows } from '../deletion-vectors.js';
 import { XTableError } from '../errors.js';
 import type { DeltaStore } from '../delta-store.js';
 
 export type DeletionVector = NonNullable<AddFile['deletionVector']>;
-
-/** Deleted rows of one data file, framed as both formats store them. */
-export interface DeletedRows {
-  readonly frame: Uint8Array;
-  readonly count: bigint;
-}
 
 export async function readDeletedRows(
   source: DeltaStore,
@@ -20,14 +15,7 @@ export async function readDeletedRows(
 ): Promise<DeletedRows> {
   const label = `the deletion vector of ${file.path}`;
   const frame = await readFrame(source, vector, label, signal);
-  const { cardinality } = decodeDeletionVector(frame);
-  if (cardinality !== BigInt(vector.cardinality)) {
-    throw new XTableError(
-      'CORRUPT_DATA',
-      `Expected ${vector.cardinality} deleted rows in ${label}, found ${cardinality}`,
-    );
-  }
-  return { frame, count: cardinality };
+  return deletedRows(frame, BigInt(vector.cardinality), label);
 }
 
 async function readFrame(
@@ -49,9 +37,7 @@ async function readFrame(
   }
   const path = storageType === 'u' ? vectorPath(pathOrInlineDv) : pathOrInlineDv;
   // The offset points at the length, which comes before the bitmap and its checksum.
-  const frame = await source.vectorReader(vector, path, signal)(Number(vector.offset ?? 1), size + 8);
-  unframeBitmap(frame, label);
-  return frame;
+  return source.vectorReader(vector, path, signal)(Number(vector.offset ?? 1), size + 8);
 }
 
 /** Identifies the content of a deletion vector. Files are immutable, so equal keys mean equal rows. */

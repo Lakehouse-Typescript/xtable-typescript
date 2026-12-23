@@ -22,8 +22,10 @@ export interface SchemaPlan {
   readonly partitionFields: readonly PartitionColumn[];
   /** How Delta readers find columns in data files. */
   readonly match: 'name' | 'id';
-  /** A column got a new field ID, so files already in the target need another check. */
+  /** Files already in the target may hold a column that got a new field ID, so they need another check. */
   readonly replaced: boolean;
+  /** At least one column has another field ID than in Delta. */
+  readonly renumbered: boolean;
 }
 
 export interface PartitionColumn {
@@ -40,9 +42,10 @@ export function planSchema(
   formatVersion: number,
 ): SchemaPlan {
   const mode = delta.metadata.configuration['delta.columnMapping.mode'] ?? 'none';
+  const largestId = Number(delta.metadata.configuration['delta.columnMapping.maxColumnId'] ?? 0);
   const planner = new SchemaPlanner(mode, existing, formatVersion);
   const { fields, mapping } = planner.struct(delta.schema, existing?.fields, '');
-  planner.assignIds();
+  planner.assignIds(largestId);
   const storageNames = mappedNames(mapping);
   const partitionFields = delta.metadata.partitionColumns.map((column) => {
     const field = fields.find(({ name }) => name === column);
@@ -61,6 +64,7 @@ export function planSchema(
     partitionFields,
     match: mode === 'id' ? 'id' : 'name',
     replaced: planner.replaced,
+    renumbered: planner.renumbered,
   };
 }
 
@@ -90,8 +94,11 @@ interface PendingId {
 
 class SchemaPlanner {
   replaced = false;
+  renumbered = false;
   readonly #mode: string;
   readonly #names: ReadonlyMap<number, string>;
+  /** Names of all columns that files of the target have, with columns that the schema dropped. */
+  readonly #storedNames: ReadonlySet<string>;
   readonly #lastColumnId: number;
   readonly #formatVersion: number;
   readonly #fields: PendingId[] = [];
@@ -100,6 +107,7 @@ class SchemaPlanner {
   constructor(mode: string, existing: ExistingSchema | undefined, formatVersion: number) {
     this.#mode = mode;
     this.#names = mappedNames(existing?.mapping ?? []);
+    this.#storedNames = new Set(this.#names.values());
     this.#lastColumnId = existing?.lastColumnId ?? 0;
     this.#formatVersion = formatVersion;
   }
@@ -116,7 +124,7 @@ class SchemaPlanner {
   }
 
   /** Keeps known IDs first, then follows Delta's order: struct fields before list and map entries. */
-  assignIds(): void {
+  assignIds(largestDeltaId: number): void {
     const pending = [...this.#fields, ...this.#elements];
     const used = new Set<number>();
     for (const { previous, path } of pending) {
@@ -128,7 +136,7 @@ class SchemaPlanner {
       }
     }
     const preferred = pending.map((item) => item.preferred ?? 0);
-    let next = Math.max(this.#lastColumnId, ...preferred);
+    let next = Math.max(this.#lastColumnId, largestDeltaId, ...preferred);
     for (const item of pending) {
       item.assign(item.previous ?? this.#newId(item, used, () => ++next));
     }
@@ -156,7 +164,7 @@ class SchemaPlanner {
     path: string,
   ): { field: Field; mapping: MutableMapping } {
     const previous = candidate && keepsId(candidate.type, source.type) ? candidate : undefined;
-    this.replaced ||= candidate !== undefined && previous === undefined;
+    this.replaced ||= previous === undefined && this.#storedNames.has(storageName);
     const field: Field = { id: 0, name: source.name, required: false, type: 'string' };
     const mapping: MutableMapping = { 'field-id': 0, names: [storageName] };
     const deltaId = this.#mode === 'none' ? undefined : source.metadata['delta.columnMapping.id'];
@@ -166,6 +174,7 @@ class SchemaPlanner {
       previous: previous?.id,
       path,
       assign: (id) => {
+        this.renumbered ||= preferred !== undefined && id !== preferred;
         if (this.#mode === 'id' && id !== preferred) {
           throw new XTableError(
             'TARGET_MISMATCH',
