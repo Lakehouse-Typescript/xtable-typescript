@@ -135,40 +135,37 @@ function describe(node: ParquetNode): string {
 
 const textKinds = new Set(['string', 'enum', 'json']);
 
+/** The stored types that readers of both formats turn into an Iceberg type. */
+const primitiveChecks: ReadonlyMap<string, (node: ParquetNode) => boolean> = new Map([
+  ['boolean', ({ type }) => type === 'BOOLEAN'],
+  ['int', (node) => isInteger(node, 'INT32')],
+  ['long', (node) => isInteger(node, 'INT32') || isInteger(node, 'INT64')],
+  ['float', ({ type }) => type === 'FLOAT'],
+  ['double', ({ type }) => type === 'FLOAT' || type === 'DOUBLE'],
+  ['date', ({ type, annotation }) => type === 'INT32' && (!annotation || annotation.kind === 'date')],
+  [
+    'string',
+    ({ type, annotation }) => type === 'BYTE_ARRAY' && (!annotation || textKinds.has(annotation.kind)),
+  ],
+  ['binary', ({ type, annotation }) => type === 'BYTE_ARRAY' && annotation?.kind !== 'decimal'],
+  ['timestamp', isTimestamp],
+  ['timestamptz', (node) => node.type === 'INT96' || isTimestamp(node)],
+  ['uuid', ({ type, length }) => type === 'FIXED_LEN_BYTE_ARRAY' && length === 16],
+  [
+    'variant',
+    ({ children }) =>
+      ['metadata', 'value'].every((name) =>
+        children.some((child) => child.name === name && child.type === 'BYTE_ARRAY'),
+      ),
+  ],
+]);
+
 function readsAs(type: string, node: ParquetNode): boolean {
-  const annotation = node.annotation;
-  switch (type) {
-    case 'boolean':
-      return node.type === 'BOOLEAN';
-    case 'int':
-      return isInteger(node, 'INT32');
-    case 'long':
-      return isInteger(node, 'INT32') || isInteger(node, 'INT64');
-    case 'float':
-      return node.type === 'FLOAT';
-    case 'double':
-      return node.type === 'FLOAT' || node.type === 'DOUBLE';
-    case 'date':
-      return node.type === 'INT32' && (!annotation || annotation.kind === 'date');
-    case 'string':
-      return node.type === 'BYTE_ARRAY' && (!annotation || textKinds.has(annotation.kind));
-    case 'binary':
-      return node.type === 'BYTE_ARRAY' && annotation?.kind !== 'decimal';
-    case 'timestamp':
-    case 'timestamptz':
-      return (
-        (node.type === 'INT96' && type === 'timestamptz') ||
-        (node.type === 'INT64' && annotation?.kind === 'timestamp' && annotation.unit !== 'nanos')
-      );
-    case 'uuid':
-      return node.type === 'FIXED_LEN_BYTE_ARRAY' && node.length === 16;
-    case 'variant':
-      return ['metadata', 'value'].every((name) =>
-        node.children.some((child) => child.name === name && child.type === 'BYTE_ARRAY'),
-      );
-    default:
-      return readsAsParameterized(type, node);
-  }
+  return primitiveChecks.get(type)?.(node) ?? readsAsParameterized(type, node);
+}
+
+function isTimestamp({ type, annotation }: ParquetNode): boolean {
+  return type === 'INT64' && annotation?.kind === 'timestamp' && annotation.unit !== 'nanos';
 }
 
 function isInteger({ type, annotation }: ParquetNode, stored: 'INT32' | 'INT64'): boolean {

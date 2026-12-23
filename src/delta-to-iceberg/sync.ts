@@ -332,7 +332,7 @@ class DeltaToIcebergSync {
       { ...this.settings, io: this.store.io, folder: dataFolder(table), formatVersion },
     );
     written.push(...new Set(addDeleteFiles.map(({ path }) => path)));
-    const { first, then } = planRemovals(plan);
+    const { first, last } = planRemovals(plan);
     await this.#rowDelta(change, first, { 'xtable.partial': 'true' });
     await this.#rowDelta(
       change,
@@ -341,7 +341,7 @@ class DeltaToIcebergSync {
           describeFile(file, filePartition(schema, specFields, file.add), specId),
         ),
         addDeleteFiles,
-        ...then,
+        ...last,
       },
       snapshotSummary(delta),
     );
@@ -417,7 +417,7 @@ type Removals = Required<Pick<FileDelta, 'removeDataFiles' | 'removeDeleteFiles'
  * Iceberg cannot remove and add the same data file in one snapshot. Files that come back with other
  * rows or another partition leave in a snapshot of their own, inside of the same commit.
  */
-function planRemovals({ files, deletes, added }: SyncPlan): { first: Removals; then: Removals } {
+function planRemovals({ files, deletes, added }: SyncPlan): { first: Removals; last: Removals } {
   const locations = new Set(added.map(({ location }) => location));
   const returning = files.removed.some(({ file }) => locations.has(file.path)) ? files.removed : [];
   const leaving = returning.length > 0 ? [] : files.removed;
@@ -431,7 +431,7 @@ function planRemovals({ files, deletes, added }: SyncPlan): { first: Removals; t
   const outdated = deletes.outdated.filter((task) => !restored.has(task));
   return {
     first,
-    then: {
+    last: {
       removeDataFiles: leaving.map(({ file }) => file.path),
       removeDeleteFiles: deleteReferences([...leaving, ...outdated]).filter(
         (reference) => !done.has(referenceKey(reference)),

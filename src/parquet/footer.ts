@@ -246,46 +246,38 @@ function readIntegerType(reader: ThriftReader): Annotation {
   return { kind: 'integer', bits, signed };
 }
 
+function integers(signed: boolean): Annotation[] {
+  return [8, 16, 32, 64].map((bits) => ({ kind: 'integer', bits, signed }));
+}
+
+const decimalConverted = 5;
+
+/** The older annotations of Parquet, at the position of their number in the format. */
+const convertedAnnotations: readonly Annotation[] = [
+  { kind: 'string' },
+  { kind: 'map' },
+  { kind: 'map' },
+  { kind: 'list' },
+  { kind: 'enum' },
+  { kind: 'decimal', precision: 0, scale: 0 },
+  { kind: 'date' },
+  { kind: 'time', unit: 'millis', utc: true },
+  { kind: 'time', unit: 'micros', utc: true },
+  { kind: 'timestamp', unit: 'millis', utc: true },
+  { kind: 'timestamp', unit: 'micros', utc: true },
+  ...integers(false),
+  ...integers(true),
+  { kind: 'json' },
+  { kind: 'bson' },
+];
+
 function convertedAnnotation({ converted, precision = 0, scale = 0 }: SchemaElement): Annotation | undefined {
-  switch (converted) {
-    case undefined:
-      return;
-    case 0:
-      return { kind: 'string' };
-    case 1:
-    case 2:
-      return { kind: 'map' };
-    case 3:
-      return { kind: 'list' };
-    case 4:
-      return { kind: 'enum' };
-    case 5:
-      return { kind: 'decimal', precision, scale };
-    case 6:
-      return { kind: 'date' };
-    case 7:
-    case 8:
-      return { kind: 'time', unit: converted === 7 ? 'millis' : 'micros', utc: true };
-    case 9:
-    case 10:
-      return { kind: 'timestamp', unit: converted === 9 ? 'millis' : 'micros', utc: true };
-    case 11:
-    case 12:
-    case 13:
-    case 14:
-      return { kind: 'integer', bits: 8 * 2 ** (converted - 11), signed: false };
-    case 15:
-    case 16:
-    case 17:
-    case 18:
-      return { kind: 'integer', bits: 8 * 2 ** (converted - 15), signed: true };
-    case 19:
-      return { kind: 'json' };
-    case 20:
-      return { kind: 'bson' };
-    default:
-      return { kind: 'other' };
+  if (converted === undefined) {
+    return;
   }
+  return converted === decimalConverted
+    ? { kind: 'decimal', precision, scale }
+    : (convertedAnnotations[converted] ?? { kind: 'other' });
 }
 
 function readChildren(

@@ -82,7 +82,7 @@ class IcebergToDeltaSync {
       }
     }
     const plan = await this.#plan(table, target, delta, state);
-    const status = delta ? 'updated' : 'created';
+    const status = delta && !rebuild ? 'updated' : 'created';
     if (dryRun) {
       return result(status, table, delta?.version, plan);
     }
@@ -208,13 +208,14 @@ function result(
   version: bigint | undefined,
   plan?: SyncPlan,
 ): IcebergToDeltaResult {
+  const changed = plan?.changed.length ?? 0;
   return {
     status,
     sourceSnapshotId: table.currentSnapshot()?.['snapshot-id'],
     version,
-    filesAdded: plan?.added.length ?? 0,
+    filesAdded: (plan?.added.length ?? 0) + (status === 'created' ? changed : 0),
     filesRemoved: plan?.removed.length ?? 0,
-    deletesUpdated: plan?.changed.length ?? 0,
+    deletesUpdated: status === 'created' ? 0 : changed,
     schemaChanged: plan?.schemaChanged ?? false,
     warnings: plan?.warnings ?? [],
   };

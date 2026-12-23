@@ -1,5 +1,5 @@
-import { stat } from 'node:fs/promises';
-import { sep } from 'node:path';
+import { open, stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { FileStorage, getDeltaErrorCode, openTable } from 'delta-typescript';
 import type { AddFile, DeltaStorage, DeltaTable } from 'delta-typescript';
@@ -28,6 +28,8 @@ export class DeltaStore {
     /** Local root directory, or undefined for object storage. */
     readonly directory: string | undefined,
     readonly location: string,
+    /** Skips the path checks of the local adapter, which cost more than the read of a footer. */
+    readonly isPlainDirectory = false,
   ) {}
 
   async open(): Promise<DeltaTable> {
@@ -127,9 +129,13 @@ export class DeltaStore {
     }
     let bytes: Uint8Array | undefined;
     try {
-      bytes = external
-        ? await this.storage.readExternal?.(key, range, signal)
-        : await this.storage.read(key, range, signal);
+      if (external) {
+        bytes = await this.storage.readExternal?.(key, range, signal);
+      } else if (this.isPlainDirectory && this.directory !== undefined && !key.split('/').includes('..')) {
+        bytes = await readLocal(join(this.directory, key), offset, length);
+      } else {
+        bytes = await this.storage.read(key, range, signal);
+      }
     } catch (cause) {
       signal?.throwIfAborted();
       throw new XTableError('UNREADABLE_FILE', `Cannot read ${key}`, { cause });
@@ -138,6 +144,16 @@ export class DeltaStore {
       throw new XTableError('UNREADABLE_FILE', `The file is shorter than expected: ${key}`);
     }
     return bytes;
+  }
+}
+
+async function readLocal(path: string, offset: number, length: number): Promise<Uint8Array> {
+  const file = await open(path);
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.allocUnsafe(length), 0, length, offset);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await file.close();
   }
 }
 
@@ -153,6 +169,7 @@ export function deltaStore(table: DeltaLocation): DeltaStore {
       new FileStorage(directory, { allowExternalFiles: true }),
       directory,
       localLocation(directory),
+      true,
     );
   }
   const { storage, location } = table;
