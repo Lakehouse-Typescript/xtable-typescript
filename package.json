@@ -5,11 +5,11 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fallintoplace/xtable-typescript.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/xtable-typescript.git"
   },
-  "homepage": "https://github.com/fallintoplace/xtable-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/xtable-typescript#readme",
   "bugs": {
-    "url": "https://github.com/fallintoplace/xtable-typescript/issues"
+    "url": "https://github.com/Lakehouse-Typescript/xtable-typescript/issues"
   },
   "type": "module",
   "keywords": [
