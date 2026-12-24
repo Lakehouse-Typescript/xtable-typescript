@@ -1,5 +1,7 @@
 # xtable-typescript
 
+[![CI](https://github.com/fallintoplace/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/fallintoplace/xtable-typescript/actions/workflows/ci.yml)
+
 Read one lake table as both Delta Lake and Apache Iceberg. `xtable-typescript`
 writes the metadata of the other format next to your table and leaves the
 Parquet data files where they are. Row deletes come along, so both formats

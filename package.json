@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Read one lake table as both Delta Lake and Apache Iceberg. Syncs metadata only, carries row deletes, copies no data.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fallintoplace/xtable-typescript.git"
+  },
+  "homepage": "https://github.com/fallintoplace/xtable-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/fallintoplace/xtable-typescript/issues"
+  },
   "type": "module",
   "keywords": [
     "delta-lake",
