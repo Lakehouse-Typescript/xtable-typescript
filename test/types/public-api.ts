@@ -29,3 +29,14 @@ await syncDeltaToIceberg('/lake/orders', { formatVersion: 1 });
 await syncIcebergToDelta('/lake/orders', { formatVersion: 2 });
 
 export const code: XTableErrorCode | undefined = getXTableErrorCode(new Error('other'));
+
+const preview = await syncDeltaToIceberg('/lake/orders', { dryRun: true });
+const reverse = await syncIcebergToDelta('/lake/orders', { dryRun: true });
+export const modes: [true, true, false, false] = [
+  preview.dryRun,
+  reverse.dryRun,
+  first.dryRun,
+  second.dryRun,
+];
+// @ts-expect-error A preview carries the previous target state.
+export const applied: DeltaToIcebergResult = preview;

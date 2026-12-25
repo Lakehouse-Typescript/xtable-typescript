@@ -33,7 +33,7 @@ export interface IcebergToDeltaOptions extends SyncOptions {
   readonly target?: DeltaLocation;
 }
 
-export interface IcebergToDeltaResult extends FileChanges {
+interface IcebergToDeltaDetails extends FileChanges {
   readonly status: SyncStatus;
   /** Iceberg snapshot that the Delta table now shows. Undefined for a table without data. */
   readonly sourceSnapshotId: bigint | undefined;
@@ -43,14 +43,31 @@ export interface IcebergToDeltaResult extends FileChanges {
 
 type Settings = Checked<IcebergToDeltaOptions>;
 
+/** A read-only plan. Version fields describe the target before the proposed changes. */
+export type IcebergToDeltaPreview = IcebergToDeltaDetails & { readonly dryRun: true };
+export type IcebergToDeltaResult = IcebergToDeltaDetails & { readonly dryRun: false };
+
 /** Makes an Iceberg table readable as a Delta table by writing a Delta log for its files. */
+export function syncIcebergToDelta(
+  iceberg: IcebergLocation,
+  options: IcebergToDeltaOptions & { readonly dryRun: true },
+): Promise<IcebergToDeltaPreview>;
+export function syncIcebergToDelta(
+  iceberg: IcebergLocation,
+  options?: IcebergToDeltaOptions & { readonly dryRun?: false },
+): Promise<IcebergToDeltaResult>;
+export function syncIcebergToDelta(
+  iceberg: IcebergLocation,
+  options: IcebergToDeltaOptions,
+): Promise<IcebergToDeltaResult | IcebergToDeltaPreview>;
 export async function syncIcebergToDelta(
   iceberg: IcebergLocation,
   options: IcebergToDeltaOptions = {},
-): Promise<IcebergToDeltaResult> {
+): Promise<IcebergToDeltaResult | IcebergToDeltaPreview> {
   const settings = checkSyncOptions(options);
   const source = icebergStore(iceberg);
-  return retryConflicts(settings.signal, () => new IcebergToDeltaSync(source, settings).run());
+  const details = await retryConflicts(settings.signal, () => new IcebergToDeltaSync(source, settings).run());
+  return settings.dryRun ? { ...details, dryRun: true } : { ...details, dryRun: false };
 }
 
 interface SyncPlan extends CommitPlan {
@@ -64,7 +81,7 @@ class IcebergToDeltaSync {
     readonly settings: Settings,
   ) {}
 
-  async run(): Promise<IcebergToDeltaResult> {
+  async run(): Promise<IcebergToDeltaDetails> {
     const { dryRun, rebuild, signal } = this.settings;
     const location = this.settings.target;
     // The target loads first, so the snapshot can only be the same or newer.
@@ -207,7 +224,7 @@ function result(
   table: IcebergTable,
   version: bigint | undefined,
   plan?: SyncPlan,
-): IcebergToDeltaResult {
+): IcebergToDeltaDetails {
   const changed = plan?.changed.length ?? 0;
   return {
     status,

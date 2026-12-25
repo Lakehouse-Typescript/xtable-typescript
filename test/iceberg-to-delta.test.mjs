@@ -231,6 +231,7 @@ test('plans without writing in a dry run', async (context) => {
   const folder = await temporaryFolder(context);
   await (await newIceberg(folder)).append(numbers(0, 3));
   const plan = await syncIcebergToDelta(folder, { dryRun: true });
+  assert.equal(plan.dryRun, true);
   assert.deepEqual([plan.status, plan.version, plan.filesAdded], ['created', undefined, 1]);
   assert.deepEqual(await filesBelow(folder, /_delta_log/), []);
 });

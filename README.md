@@ -136,6 +136,18 @@ the column.
   scheduled runs.
 - [Errors and warnings](docs/errors.md): what each code means and what to do.
 
+## Distinguish a preview from a completed sync
+
+Both sync functions return a result tagged with `dryRun`. With `dryRun: true`,
+TypeScript infers `DeltaToIcebergPreview` or `IcebergToDeltaPreview`.
+The status and counts describe proposed changes. Target versions describe
+the existing table and can be `undefined` for a planned creation.
+
+`concurrency` bounds parallel file reads (16 by default). Aborting stops
+pending work at the next cancellation check. Files already staged can
+remain, and a published commit stays visible. After an interrupted write,
+open the target or run a fresh preview to see which changes remain.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`,

@@ -47,7 +47,7 @@ export interface DeltaToIcebergOptions extends SyncOptions {
   readonly historyRetentionMs?: number;
 }
 
-export interface DeltaToIcebergResult extends FileChanges {
+interface DeltaToIcebergDetails extends FileChanges {
   readonly status: SyncStatus;
   /** Delta version that the Iceberg table now shows. */
   readonly sourceVersion: bigint;
@@ -62,17 +62,34 @@ type Settings = Checked<DeltaToIcebergOptions>;
 
 const week = 604_800_000;
 
+/** A read-only plan. Version fields describe the target before the proposed changes. */
+export type DeltaToIcebergPreview = DeltaToIcebergDetails & { readonly dryRun: true };
+export type DeltaToIcebergResult = DeltaToIcebergDetails & { readonly dryRun: false };
+
 /** Makes a Delta table readable as an Iceberg table by writing Iceberg metadata for its files. */
+export function syncDeltaToIceberg(
+  delta: DeltaLocation,
+  options: DeltaToIcebergOptions & { readonly dryRun: true },
+): Promise<DeltaToIcebergPreview>;
+export function syncDeltaToIceberg(
+  delta: DeltaLocation,
+  options?: DeltaToIcebergOptions & { readonly dryRun?: false },
+): Promise<DeltaToIcebergResult>;
+export function syncDeltaToIceberg(
+  delta: DeltaLocation,
+  options: DeltaToIcebergOptions,
+): Promise<DeltaToIcebergResult | DeltaToIcebergPreview>;
 export async function syncDeltaToIceberg(
   delta: DeltaLocation,
   options: DeltaToIcebergOptions = {},
-): Promise<DeltaToIcebergResult> {
+): Promise<DeltaToIcebergResult | DeltaToIcebergPreview> {
   const settings = checkOptions(options);
   const source = deltaStore(delta);
   const store = icebergStore(options.target ?? defaultTarget(source));
   assertSeparate(source, store);
   const sync = new DeltaToIcebergSync(source, store, settings);
-  return retryConflicts(settings.signal, () => sync.run());
+  const details = await retryConflicts(settings.signal, () => sync.run());
+  return settings.dryRun ? { ...details, dryRun: true } : { ...details, dryRun: false };
 }
 
 function checkOptions(options: DeltaToIcebergOptions): Settings {
@@ -135,7 +152,7 @@ class DeltaToIcebergSync {
     this.#rebuild = settings.rebuild ?? false;
   }
 
-  async run(): Promise<DeltaToIcebergResult> {
+  async run(): Promise<DeltaToIcebergDetails> {
     const { dryRun, signal } = this.settings;
     // The target loads first, so the Delta version can only be the same or newer.
     const loaded = await this.store.load(signal);
@@ -478,7 +495,7 @@ function result(
   delta: DeltaTable,
   table: IcebergTable | undefined,
   plan: Pick<SyncPlan, 'formatVersion'> & Partial<SyncPlan>,
-): DeltaToIcebergResult {
+): DeltaToIcebergDetails {
   return {
     status,
     sourceVersion: delta.version,
