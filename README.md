@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml)
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Read one lake table as both Delta Lake and Apache Iceberg. `xtable-typescript`
 writes the metadata of the other format next to your table and leaves the
 Parquet data files where they are. Row deletes come along, so both formats
@@ -16,6 +18,46 @@ Use Node.js 22.15 or later:
 ```sh
 npm install xtable-typescript
 ```
+
+### Try it with sample data
+
+The CLI works with an existing table. To create your own input and inspect
+the result, install the two libraries imported by this example.
+
+```sh
+npm install delta-typescript iceberg-typescript
+```
+
+Save `mirror.mjs` and run `node mirror.mjs`. It prints `created`, `42n`, and
+`up-to-date`. The temporary folder is removed at the end.
+
+```js
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createTable, s } from 'delta-typescript';
+import { LocalTable } from 'iceberg-typescript/table';
+import { syncDeltaToIceberg } from 'xtable-typescript';
+
+const path = await mkdtemp(join(tmpdir(), 'xtable-'));
+try {
+  const orders = await createTable(path, s.struct({ id: s.long() }));
+  await orders.append([{ id: 42n }]);
+  console.log((await syncDeltaToIceberg(path)).status);
+  const mirror = await LocalTable.open(join(path, '_iceberg'));
+  for await (const row of mirror.scan()) console.log(row.id);
+  console.log((await syncDeltaToIceberg(path)).status);
+} finally {
+  await rm(path, { recursive: true, force: true });
+}
+```
+
+[Add Spark to the example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to filter the Delta rows before the sync.
+
+### Sync an existing table
+
+Replace the sample paths below with your table folders. Choose one source
+format for each table and run its command after each new write.
 
 Make a Delta table readable as Iceberg:
 
@@ -98,3 +140,6 @@ the column.
 
 Run the standard checks with `npm test`, `npm run lint`,
 `npm run format:check` and `npm run check:package`.
+
+[lh-pkg]: https://www.npmjs.com/package/xtable-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

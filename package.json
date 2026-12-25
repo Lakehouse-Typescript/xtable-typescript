@@ -1,13 +1,13 @@
 {
   "name": "xtable-typescript",
   "version": "0.1.0",
-  "description": "Read one lake table as both Delta Lake and Apache Iceberg. Syncs metadata only, carries row deletes, copies no data.",
+  "description": "Sync Apache Iceberg and Delta Lake metadata in TypeScript while keeping Parquet files in place.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/xtable-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/xtable-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/xtable-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/xtable-typescript/issues"
   },
