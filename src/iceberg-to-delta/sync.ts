@@ -44,7 +44,10 @@ interface IcebergToDeltaDetails extends FileChanges {
 type Settings = Checked<IcebergToDeltaOptions>;
 
 /** A read-only plan. Version fields describe the target before the proposed changes. */
-export type IcebergToDeltaPreview = IcebergToDeltaDetails & { readonly dryRun: true };
+export type IcebergToDeltaPreview = IcebergToDeltaDetails & { readonly dryRun: true } & (
+    | { readonly targetState: 'missing'; readonly version: undefined }
+    | { readonly targetState: 'existing'; readonly version: bigint }
+  );
 export type IcebergToDeltaResult = IcebergToDeltaDetails & { readonly dryRun: false };
 
 /** Makes an Iceberg table readable as a Delta table by writing a Delta log for its files. */
@@ -67,7 +70,12 @@ export async function syncIcebergToDelta(
   const settings = checkSyncOptions(options);
   const source = icebergStore(iceberg);
   const details = await retryConflicts(settings.signal, () => new IcebergToDeltaSync(source, settings).run());
-  return settings.dryRun ? { ...details, dryRun: true } : { ...details, dryRun: false };
+  if (!settings.dryRun) {
+    return { ...details, dryRun: false };
+  }
+  return details.version === undefined
+    ? { ...details, dryRun: true, targetState: 'missing', version: undefined }
+    : { ...details, dryRun: true, targetState: 'existing', version: details.version };
 }
 
 interface SyncPlan extends CommitPlan {

@@ -232,8 +232,13 @@ test('plans without writing in a dry run', async (context) => {
   await (await newIceberg(folder)).append(numbers(0, 3));
   const plan = await syncIcebergToDelta(folder, { dryRun: true });
   assert.equal(plan.dryRun, true);
+  assert.equal(plan.targetState, 'missing');
   assert.deepEqual([plan.status, plan.version, plan.filesAdded], ['created', undefined, 1]);
   assert.deepEqual(await filesBelow(folder, /_delta_log/), []);
+  await syncIcebergToDelta(folder);
+  const existing = await syncIcebergToDelta(folder, { dryRun: true });
+  assert.equal(existing.targetState, 'existing');
+  assert.equal(typeof existing.version, 'bigint');
 });
 
 test('works after the whole table moved', async (context) => {

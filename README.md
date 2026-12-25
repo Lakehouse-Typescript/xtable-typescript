@@ -148,6 +148,10 @@ pending work at the next cancellation check. Files already staged can
 remain, and a published commit stays visible. After an interrupted write,
 open the target or run a fresh preview to see which changes remain.
 
+## Inspect the target before applying a preview
+
+With `dryRun: true`, `targetState` describes the table before synchronization. The `missing` case plans creation. The `existing` case provides `metadataLocation` for Iceberg or `version` for Delta, even when a rebuild plans to replace that table. Use `status` to see the proposed action.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`,

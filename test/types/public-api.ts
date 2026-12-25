@@ -40,3 +40,16 @@ export const modes: [true, true, false, false] = [
 ];
 // @ts-expect-error A preview carries the previous target state.
 export const applied: DeltaToIcebergResult = preview;
+
+if (preview.targetState === 'existing') {
+  preview.metadataLocation.toUpperCase();
+} else {
+  const missing: undefined = preview.snapshotId;
+  void missing;
+}
+if (reverse.targetState === 'existing') {
+  reverse.version.toString();
+} else {
+  const missing: undefined = reverse.version;
+  void missing;
+}
