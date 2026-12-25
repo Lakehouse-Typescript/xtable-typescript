@@ -9,7 +9,7 @@ writes the metadata of the other format next to your table and leaves the
 Parquet data files where they are. Row deletes come along, so both formats
 return the same rows.
 
-[Quick start](#install-and-start) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 ## Install and start
 

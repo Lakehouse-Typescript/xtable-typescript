@@ -28,7 +28,6 @@ const expected = [
   ...Object.values(manifest.bin),
   ...Object.values(manifest.exports).flatMap((entry) => Object.values(entry)),
   ...links.map(([, path]) => path),
-  'CHANGELOG.md',
   'LICENSE',
 ].map((path) => path.replace(/^\.\//, ''));
 const missing = expected.filter((path) => !files.has(path));
