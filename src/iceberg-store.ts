@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import { createMetadata, stringifyIcebergJson } from 'iceberg-typescript/metadata';
@@ -99,6 +99,12 @@ export interface IcebergStore {
   placement(source: string): Placement;
   load(signal?: AbortSignal): Promise<IcebergTable | undefined>;
   create(definition: TableDefinition, signal?: AbortSignal): Promise<IcebergTable>;
+  /** When supported, publish the initial metadata and files in one step. */
+  createWithChange?(
+    definition: TableDefinition,
+    work: ChangeWork,
+    signal?: AbortSignal,
+  ): Promise<IcebergTable>;
   /** Publishes a change to `table`, or fails with a conflict when the table moved on. */
   change(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable>;
   /** Forgets snapshots older than the time in milliseconds, but never the current one. */
@@ -142,6 +148,49 @@ class DirectoryStore implements IcebergStore {
 
   create({ schema, ...options }: TableDefinition, signal?: AbortSignal): Promise<LocalTable> {
     return creating(LocalTable.create(this.directory, schema, { ...options, ...withSignal(signal) }));
+  }
+
+  async createWithChange(
+    { schema, ...options }: TableDefinition,
+    work: ChangeWork,
+    signal?: AbortSignal,
+  ): Promise<LocalTable> {
+    signal?.throwIfAborted();
+    const metadata = join(this.directory, 'metadata');
+    await mkdir(metadata, { recursive: true });
+    const stage = await mkdtemp(join(metadata, '.xtable-'));
+    try {
+      // Keep the empty table private. Set the final location before writing any
+      // manifests or delete files so they remain valid when the draft goes away.
+      const draft = await LocalTable.create(stage, schema, { ...options, ...withSignal(signal) });
+      const complete = await changeLocal(draft, work, signal, this.directory);
+      const first = join(stage, 'first.json');
+      const file = await open(first, 'wx');
+      try {
+        await file.writeFile(stringifyIcebergJson({ ...complete.metadata, 'metadata-log': [] }));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      signal?.throwIfAborted();
+      // A hard link publishes a complete file and cannot replace another
+      // creator's version. The version hint is optional and may already be newer.
+      try {
+        await link(first, join(metadata, 'v1.metadata.json'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw changedMeanwhile(this.name, error);
+        }
+        throw error;
+      }
+      const hint = join(stage, 'hint');
+      await writeFile(hint, '1')
+        .then(() => link(hint, join(metadata, 'version-hint.text')))
+        .catch(() => {});
+      return await LocalTable.open(this.directory);
+    } finally {
+      await rm(stage, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   change(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable> {
@@ -283,24 +332,30 @@ class RestStore implements IcebergStore {
   }
 }
 
-function changeLocal(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable> {
+function changeLocal(
+  table: IcebergTable,
+  work: ChangeWork,
+  signal?: AbortSignal,
+  location?: string,
+): Promise<IcebergTable> {
   if (!(table instanceof LocalTable)) {
     throw new TypeError('Expected a table from this store');
   }
-  const publish = table.transaction(
-    (transaction) =>
-      work({
-        get table() {
-          return transaction.table;
-        },
-        upgrade: (formatVersion) => transaction.table.upgrade(formatVersion),
-        updateSchema: (schema) => transaction.table.updateSchema(schema),
-        partitionBy: (columns) => transaction.table.updatePartitionSpec(identityFields(columns)),
-        updateProperties: (updates) => transaction.table.updateProperties(updates),
-        rowDelta: (files, options) => transaction.table.rowDelta(files, options),
-      }),
-    withSignal(signal),
-  );
+  const publish = table.transaction(async (transaction) => {
+    if (location !== undefined) {
+      await transaction.table.updateLocation(location);
+    }
+    await work({
+      get table() {
+        return transaction.table;
+      },
+      upgrade: (formatVersion) => transaction.table.upgrade(formatVersion),
+      updateSchema: (schema) => transaction.table.updateSchema(schema),
+      partitionBy: (columns) => transaction.table.updatePartitionSpec(identityFields(columns)),
+      updateProperties: (updates) => transaction.table.updateProperties(updates),
+      rowDelta: (files, options) => transaction.table.rowDelta(files, options),
+    });
+  }, withSignal(signal));
   return conflicting(publish, table.location());
 }
 

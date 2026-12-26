@@ -6,7 +6,7 @@ import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { XTableError, countOf, defined, errorMessage, getXTableErrorCode } from '../errors.js';
 import { dataFolder, icebergFolder, icebergStore, isIcebergConflict } from '../iceberg-store.js';
-import type { IcebergStore, TableChange } from '../iceberg-store.js';
+import type { IcebergStore, TableChange, TableDefinition } from '../iceberg-store.js';
 import { pathWithin } from '../locations.js';
 import { parseInterval } from '../intervals.js';
 import { nameMappingProperty, readNameMapping } from '../name-mapping.js';
@@ -161,7 +161,9 @@ class DeltaToIcebergSync {
     const { dryRun, signal } = this.settings;
     // The target loads first, so the Delta version can only be the same or newer.
     const loaded = await this.store.load(signal).catch((cause: unknown) => {
-      if (!this.#rebuild || getIcebergErrorCode(cause) !== 'INVALID_METADATA') throw cause;
+      if (!this.#rebuild || getIcebergErrorCode(cause) !== 'INVALID_METADATA') {
+        throw cause;
+      }
       throw new XTableError(
         'CORRUPT_DATA',
         `Cannot verify the Iceberg mirror at ${this.store.name}: ${errorMessage(cause)}. ` +
@@ -195,8 +197,7 @@ class DeltaToIcebergSync {
       await this.store.drop(signal);
       this.#rebuild = false;
     }
-    const base = table ?? (await this.#create(delta, plan));
-    const committed = await this.#commit(delta, base, plan);
+    const committed = await this.#commit(delta, table, plan);
     const trimmed = await this.#trim(committed, delta);
     return result(status, delta, trimmed.table, {
       ...plan,
@@ -291,44 +292,46 @@ class DeltaToIcebergSync {
     return requested ?? current;
   }
 
-  #create(delta: DeltaTable, { schema, formatVersion }: SyncPlan): Promise<IcebergTable> {
+  #definition(delta: DeltaTable, { schema, formatVersion }: SyncPlan): TableDefinition {
     const { properties, ...placement } = this.store.placement(this.source.location);
-    return this.store.create(
-      {
-        ...placement,
-        schema: icebergSchema(schema),
-        partitionSpec: {
-          'spec-id': 0,
-          fields: schema.partitionFields.map(({ id, name }, index) => ({
-            'field-id': 1000 + index,
-            'source-id': id,
-            name,
-            transform: 'identity',
-          })),
-        },
-        formatVersion,
-        properties: {
-          ...properties,
-          ...creationProperties(delta),
-          [nameMappingProperty]: JSON.stringify(schema.mapping),
-        },
+    return {
+      ...placement,
+      schema: icebergSchema(schema),
+      partitionSpec: {
+        'spec-id': 0,
+        fields: schema.partitionFields.map(({ id, name }, index) => ({
+          'field-id': 1000 + index,
+          'source-id': id,
+          name,
+          transform: 'identity',
+        })),
       },
-      this.settings.signal,
-    );
+      formatVersion,
+      properties: {
+        ...properties,
+        ...creationProperties(delta),
+        [nameMappingProperty]: JSON.stringify(schema.mapping),
+      },
+    };
   }
 
-  async #commit(delta: DeltaTable, base: IcebergTable, plan: SyncPlan): Promise<IcebergTable> {
+  async #commit(delta: DeltaTable, base: IcebergTable | undefined, plan: SyncPlan): Promise<IcebergTable> {
     const written: string[] = [];
     try {
-      return await this.store.change(
-        base,
-        async (change) => {
-          await applyLayout(change, plan);
-          await this.#applyFiles(change, delta, plan, written);
-          await change.updateProperties(syncProperties(delta, change.table));
-        },
-        this.settings.signal,
-      );
+      const { signal } = this.settings;
+      const work = async (change: TableChange) => {
+        await applyLayout(change, plan);
+        await this.#applyFiles(change, delta, plan, written);
+        await change.updateProperties(syncProperties(delta, change.table));
+      };
+      if (!base) {
+        const definition = this.#definition(delta, plan);
+        if (this.store.createWithChange) {
+          return await this.store.createWithChange(definition, work, signal);
+        }
+        base = await this.store.create(definition, signal);
+      }
+      return await this.store.change(base, work, signal);
     } catch (error) {
       if (getXTableErrorCode(error) === 'COMMIT_CONFLICT') {
         await Promise.allSettled(written.map((path) => this.store.io.delete(path)));

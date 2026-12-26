@@ -309,7 +309,10 @@ test('rebuild preserves unreadable Delta targets and explains recovery', async (
   const commit = join(folder, '_delta_log', '00000000000000000000.json');
   await writeFile(commit, '{broken');
   for (const target of [undefined, folder]) {
-    await assert.rejects(syncIcebergToDelta(folder, { target, rebuild: true }), rejectsWith('CORRUPT_DATA', /--target/));
+    await assert.rejects(
+      syncIcebergToDelta(folder, { target, rebuild: true }),
+      rejectsWith('CORRUPT_DATA', /--target/),
+    );
     assert.equal(await readFile(commit, 'utf8'), '{broken');
   }
   const target = join(folder, '_recovered');

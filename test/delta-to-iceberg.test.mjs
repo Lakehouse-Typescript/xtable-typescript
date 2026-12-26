@@ -1,3 +1,4 @@
+import { getIcebergErrorCode } from 'iceberg-typescript';
 import assert from 'node:assert/strict';
 import { readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -427,9 +428,42 @@ test('rebuild protects an unreadable mirror and suggests a fresh target', async 
   const { metadataLocation } = await syncDeltaToIceberg(folder);
   const metadata = new URL(metadataLocation);
   await writeFile(metadata, '{broken');
-  await assert.rejects(syncDeltaToIceberg(folder, { rebuild: true }), rejectsWith('CORRUPT_DATA', /--target/));
+  await assert.rejects(
+    syncDeltaToIceberg(folder, { rebuild: true }),
+    rejectsWith('CORRUPT_DATA', /--target/),
+  );
   assert.equal(await readFile(metadata, 'utf8'), '{broken');
   const target = join(folder, '_recovered');
   await syncDeltaToIceberg(folder, { target });
   await assertSameRows(folder, target, 10);
+});
+
+test('an interrupted first sync never publishes an empty local mirror', async (context) => {
+  const folder = await temporaryFolder(context);
+  await (await newDelta(folder)).append(numbers(0, 10));
+  const target = mirror(folder);
+  const create = LocalTable.create.bind(LocalTable);
+  const interrupt = context.mock.method(LocalTable, 'create', async (...args) => {
+    await create(...args);
+    await assert.rejects(
+      LocalTable.open(target),
+      (error) => getIcebergErrorCode(error) === 'CATALOG_NOT_FOUND',
+    );
+    throw new Error('interrupted before first commit');
+  });
+  await assert.rejects(syncDeltaToIceberg(folder), /interrupted before first commit/);
+  interrupt.mock.restore();
+  await assert.rejects(
+    LocalTable.open(target),
+    (error) => getIcebergErrorCode(error) === 'CATALOG_NOT_FOUND',
+  );
+  await syncDeltaToIceberg(folder);
+  await assertSameRows(folder, target, 10);
+  const table = await LocalTable.open(target);
+  assert.ok(table.currentSnapshot());
+  assert.deepEqual(table.metadata['metadata-log'] ?? [], []);
+  assert.doesNotMatch(
+    JSON.stringify(table.metadata, (_, value) => (typeof value === 'bigint' ? String(value) : value)),
+    /\.xtable-/,
+  );
 });

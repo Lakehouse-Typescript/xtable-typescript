@@ -95,7 +95,7 @@ class IcebergToDeltaSync {
     const location = this.settings.target;
     // The target loads first, so the snapshot can only be the same or newer.
     const early = location === undefined ? undefined : deltaStore(location);
-    const before = early && await this.#openTarget(early);
+    const before = early && (await this.#openTarget(early));
     const table = await this.#open();
     const target = early ?? deltaStore(await defaultTarget(this.source, table));
     const delta = early ? before : await this.#openTarget(target);
@@ -122,10 +122,16 @@ class IcebergToDeltaSync {
     try {
       return await target.openIfPresent();
     } catch (cause) {
-      if (!this.settings.rebuild || getDeltaErrorCode(cause) !== 'INVALID_METADATA') throw cause;
+      if (!this.settings.rebuild || getDeltaErrorCode(cause) !== 'INVALID_METADATA') {
+        throw cause;
+      }
       throw new XTableError(
         'CORRUPT_DATA',
-        'Cannot verify the Delta mirror at ' + target.location + ': ' + errorMessage(cause) + '. ' +
+        'Cannot verify the Delta mirror at ' +
+          target.location +
+          ': ' +
+          errorMessage(cause) +
+          '. ' +
           'The target was left intact. Restore its metadata or sync to a new target with --target.',
         { cause },
       );
