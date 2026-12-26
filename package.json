@@ -1,6 +1,6 @@
 {
   "name": "xtable-typescript",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Sync Apache Hudi Copy-on-Write and Delta Lake tables to Apache Iceberg, or Iceberg to Delta Lake, with TypeScript.",
   "license": "Apache-2.0",
   "repository": {
