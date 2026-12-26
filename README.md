@@ -13,6 +13,8 @@ return the same rows.
 
 ## Install and start
 
+The installed command is `xtable`. Its aliases are `xtable-ts` and `xtable-typescript`.
+
 Use Node.js 22.15 or later:
 
 ```sh

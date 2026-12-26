@@ -39,7 +39,9 @@
     }
   },
   "bin": {
-    "xtable": "dist/cli.js"
+    "xtable": "dist/cli.js",
+    "xtable-ts": "dist/cli.js",
+    "xtable-typescript": "dist/cli.js"
   },
   "files": [
     "dist/",

@@ -9,9 +9,12 @@ import { syncHudiToIceberg } from './hudi-to-iceberg.js';
 import { syncIcebergToDelta } from './iceberg-to-delta/sync.js';
 import type { FileChanges, IcebergLocation, SyncOptions, SyncStatus } from './types.js';
 
-const usage = `Usage: xtable delta-to-iceberg <delta table> [options]
-       xtable hudi-to-iceberg <local Copy-on-Write table> [options]
-       xtable iceberg-to-delta <iceberg table> [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'xtable-ts' || invokedName === 'xtable-typescript' ? invokedName : 'xtable';
+
+const usage = `Usage: ${cliName} delta-to-iceberg <delta table> [options]
+       ${cliName} hudi-to-iceberg <local Copy-on-Write table> [options]
+       ${cliName} iceberg-to-delta <iceberg table> [options]
 
 A Delta table is a local directory or an s3:// location. An Iceberg table is a
 local directory, or a name such as sales.orders together with --rest.
@@ -26,7 +29,7 @@ Options:
   --dry-run               Check every file and report the changes without writing
   --json                  Print the result as JSON
   --version               Print the version
-  --help                  Print this help
+  -h, --help              Print this help
 `;
 
 const settings = {
@@ -38,7 +41,7 @@ const settings = {
   'dry-run': { type: 'boolean', default: false },
   json: { type: 'boolean', default: false },
   version: { type: 'boolean', default: false },
-  help: { type: 'boolean', default: false },
+  help: { type: 'boolean', short: 'h', default: false },
 } as const;
 
 type Values = ReturnType<typeof readArguments>['values'];
@@ -109,7 +112,8 @@ function readArguments(args: readonly string[]) {
   try {
     return parseArgs({ args: [...args], options: settings, allowPositionals: true });
   } catch (cause) {
-    throw new XTableError('INVALID_ARGUMENT', errorMessage(cause), { cause });
+    const message = errorMessage(cause).split('. To specify a positional argument')[0];
+    throw new XTableError('INVALID_ARGUMENT', `${message}\nRun ${cliName} --help for usage.`, { cause });
   }
 }
 
@@ -151,7 +155,7 @@ async function main(args: readonly string[]): Promise<string> {
   const [command = '', source, ...others] = positionals;
   const run = Object.hasOwn(commands, command) ? commands[command] : undefined;
   if (!run || source === undefined || others.length > 0) {
-    throw new XTableError('INVALID_ARGUMENT', 'Pass a command and one table. See xtable --help');
+    throw new XTableError('INVALID_ARGUMENT', `Pass a command and one table. See ${cliName} --help`);
   }
   const report = await run(source, values);
   return values.json
