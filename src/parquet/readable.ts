@@ -1,6 +1,7 @@
 import type { IcebergField, IcebergFieldType } from '../iceberg-schema.js';
 import { XTableError } from '../errors.js';
 import { decimalType } from '../values.js';
+import { ColumnIndex } from './column-index.js';
 import type { ParquetFooter, ParquetNode } from './footer.js';
 
 /** Walks the columns of a file next to the table schema and checks that every type is readable. */
@@ -18,14 +19,14 @@ export abstract class ColumnCheck {
   /** Finds the column of a field among the columns of its parent. */
   protected abstract find(
     field: IcebergField,
-    nodes: readonly ParquetNode[],
+    columns: ColumnIndex,
     path: readonly string[],
   ): ParquetNode | undefined;
 
-  struct(fields: readonly IcebergField[], nodes: readonly ParquetNode[], parent: readonly string[]): void {
+  struct(fields: readonly IcebergField[], columns: ColumnIndex, parent: readonly string[]): void {
     for (const field of fields) {
       const path = [...parent, field.name];
-      const node = this.find(field, nodes, path);
+      const node = this.find(field, columns, path);
       if (node) {
         this.#column(field.type, node, path);
         if (field.type === 'double' && node.type === 'FLOAT') {
@@ -59,7 +60,7 @@ export abstract class ColumnCheck {
         if (node.type !== undefined || node.annotation) {
           throw this.problem(path, `the file stores ${describe(node)}, expected a struct`);
         }
-        this.struct(type.fields, node.children, path);
+        this.struct(type.fields, new ColumnIndex(node.children), path);
         return;
       case 'list':
         this.#list(type, node, path);

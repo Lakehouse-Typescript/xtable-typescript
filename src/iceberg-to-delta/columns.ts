@@ -1,6 +1,7 @@
 import type { IcebergField } from '../iceberg-schema.js';
 import { XTableError } from '../errors.js';
 import type { NameMapping } from '../name-mapping.js';
+import { ColumnIndex } from '../parquet/column-index.js';
 import type { ParquetFooter, ParquetNode } from '../parquet/footer.js';
 import { ColumnCheck } from '../parquet/readable.js';
 
@@ -35,7 +36,7 @@ export function locateColumns(source: ColumnSource, fields: readonly IcebergFiel
     );
   }
   const check = new IcebergColumnCheck(source);
-  check.struct(fields, footer.columns, []);
+  check.struct(fields, new ColumnIndex(footer.columns), []);
   const { int96, names, siblings } = check;
   return { path, hasIds: footer.hasIds, int96, names, siblings };
 }
@@ -43,25 +44,24 @@ export function locateColumns(source: ColumnSource, fields: readonly IcebergFiel
 class IcebergColumnCheck extends ColumnCheck {
   readonly names = new Map<number, string>();
   readonly siblings = new Map<number, ReadonlySet<string>>();
-  readonly #mapped: ReadonlyMap<number, readonly string[]>;
+  readonly #mapped: ReadonlyMap<number, readonly string[]> | undefined;
 
   constructor(readonly source: ColumnSource) {
     super(source.footer, source.path);
-    this.#mapped = allNames(source.mapping);
+    this.#mapped = source.footer.hasIds ? undefined : allNames(source.mapping);
   }
 
   protected override find(
     field: IcebergField,
-    nodes: readonly ParquetNode[],
+    columns: ColumnIndex,
     path: readonly string[],
   ): ParquetNode | undefined {
-    const names = this.footer.hasIds ? [] : (this.#mapped.get(field.id) ?? []);
-    const node = nodes.find(({ id, name }) => (this.footer.hasIds ? id === field.id : names.includes(name)));
+    const node = this.#mapped ? columns.firstOf(this.#mapped.get(field.id) ?? []) : columns.byId(field.id);
     if (node) {
       this.names.set(field.id, node.name);
     } else {
       this.#missing(field, path);
-      this.siblings.set(field.id, new Set(nodes.map(({ name }) => name.toLowerCase())));
+      this.siblings.set(field.id, columns.lowerNames);
     }
     return node;
   }

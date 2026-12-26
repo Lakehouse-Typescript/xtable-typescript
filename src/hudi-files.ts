@@ -7,6 +7,7 @@ import { XTableError } from './errors.js';
 import { localLocation, pathWithin } from './locations.js';
 import { ignoreOtherColumns } from './name-mapping.js';
 import type { NameMapping } from './name-mapping.js';
+import { ColumnIndex } from './parquet/column-index.js';
 import { readFooter } from './parquet/footer.js';
 import { checkReadable } from './delta-to-iceberg/readable.js';
 
@@ -168,8 +169,9 @@ export async function hudiFiles(
       ) {
         throw new XTableError('UNREADABLE_FILE', 'Hudi snapshot and Parquet file disagree: ' + path);
       }
+      const columns = new ColumnIndex(footer.columns);
       for (const field of fields) {
-        const node = footer.columns.find((c) => c.name === field.name);
+        const node = columns.byName(field.name);
         if (!node || (field.required && node.repetition !== 'required')) {
           throw new XTableError(
             'UNREADABLE_FILE',
@@ -177,7 +179,7 @@ export async function hudiFiles(
           );
         }
       }
-      checkReadable(footer, path, { fields, match: 'name', storageNames: new Map() });
+      checkReadable(footer, path, { fields, match: 'name', storageNames: new Map() }, columns);
       return {
         columns: footer.columns,
         file: {

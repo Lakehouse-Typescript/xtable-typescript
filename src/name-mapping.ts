@@ -64,8 +64,11 @@ export function ignoreOtherColumns(mapping: NameMapping, columns: readonly Store
     const byName = new Map(stored.map((column) => [column.name, column]));
     const known = level.map((field) => {
       const column = field.names.map((name) => byName.get(name)).find((match) => match !== undefined);
-      const fields = column && cover(field.fields ?? [], childColumns(column));
-      return fields && fields !== field.fields && fields.length > 0 ? { ...field, fields } : field;
+      if (!column?.children.length) {
+        return field;
+      }
+      const fields = cover(field.fields ?? [], childColumns(column));
+      return fields !== field.fields && fields.length > 0 ? { ...field, fields } : field;
     });
     const names = new Set(level.flatMap((field) => field.names));
     const others = stored.flatMap((column) => {

@@ -198,3 +198,53 @@ test('finds the columns of an Iceberg file by ID or by name mapping', async () =
   await assert.rejects(locate(lacking, { partition }), rejectsWith('UNREADABLE_FILE', /partition value/));
   await locate(lacking, { partition, partitionIds: new Set([1]) });
 });
+
+test('shares missing-column names within a struct and keeps nested names separate', async () => {
+  const columns = Array.from({ length: 64 }, (_, i) => ({ id: i + 1, name: 'C' + i, type: 'INT64' }));
+  const { footer } = await footerOf(
+    parquetFile([
+      ...columns,
+      { id: 65, name: 'group', children: [{ id: 66, name: 'Inner', type: 'INT32' }] },
+    ]),
+  );
+  const missing = Array.from({ length: 64 }, (_, i) => field(100 + i, 'added' + i, 'long'));
+  const fields = [
+    ...columns.map(({ id, name }) => field(id, name, 'long')).reverse(),
+    field(65, 'group', { type: 'struct', fields: [field(67, 'x', 'int'), field(68, 'y', 'int')] }),
+    ...missing,
+  ];
+  const { siblings, names } = locateColumns(
+    { path: 'old.parquet', footer, mapping: [], partition: new Map(), partitionIds: new Set() },
+    fields,
+  );
+  assert.equal(names.get(64), 'C63');
+  assert.equal(siblings.size, missing.length + 2);
+  assert.equal(new Set(siblings.values()).size, 2);
+  assert.deepEqual(siblings.get(67), new Set(['inner']));
+  assert.deepEqual(siblings.get(100), new Set([...columns.map(({ name }) => name.toLowerCase()), 'group']));
+});
+
+test('matches aliases in file order and checks physical names on wide files', async () => {
+  const columns = Array.from({ length: 64 }, (_, i) => ({ name: 'c' + i, type: 'INT64' }));
+  const { footer } = await footerOf(parquetFile(columns));
+  const fields = [field(1, 'logical', 'long')];
+  const mapping = [{ 'field-id': 1, names: ['c63', 'c2'] }];
+  const { names } = locateColumns(
+    { path: 'old.parquet', footer, mapping, partition: new Map(), partitionIds: new Set() },
+    fields,
+  );
+  assert.equal(names.get(1), 'c2');
+
+  const schema = { fields, match: 'name', storageNames: new Map([[1, 'C63']]) };
+  assert.throws(
+    () => checkReadable(footer, 'old.parquet', schema),
+    rejectsWith('UNREADABLE_FILE', /spells the column 'c63'/),
+  );
+  const identified = await footerOf(parquetFile(columns.map((column, i) => ({ ...column, id: i + 1 }))));
+  schema.storageNames.set(1, 'c63');
+  assert.throws(
+    () => checkReadable(identified.footer, 'new.parquet', schema),
+    rejectsWith('UNREADABLE_FILE', /field ID 64/),
+  );
+  checkReadable(identified.footer, 'new.parquet', { ...schema, match: 'id' });
+});

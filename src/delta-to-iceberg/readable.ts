@@ -1,4 +1,5 @@
 import type { IcebergField } from '../iceberg-schema.js';
+import { ColumnIndex } from '../parquet/column-index.js';
 import type { ParquetFooter, ParquetNode } from '../parquet/footer.js';
 import { ColumnCheck } from '../parquet/readable.js';
 import type { SchemaPlan } from './schema.js';
@@ -8,9 +9,10 @@ export function checkReadable(
   footer: ParquetFooter,
   path: string,
   schema: Pick<SchemaPlan, 'fields' | 'storageNames' | 'match'>,
+  columns = new ColumnIndex(footer.columns),
 ): ColumnCheck {
   const check = new DeltaColumnCheck(footer, path, schema);
-  check.struct(schema.fields, footer.columns, []);
+  check.struct(schema.fields, columns, []);
   return check;
 }
 
@@ -25,17 +27,20 @@ class DeltaColumnCheck extends ColumnCheck {
 
   protected override find(
     field: IcebergField,
-    nodes: readonly ParquetNode[],
+    columns: ColumnIndex,
     path: readonly string[],
   ): ParquetNode | undefined {
-    const name = this.schema.storageNames.get(field.id) ?? field.name;
-    const named = nodes.find((node) => node.name === name);
-    if (!this.footer.hasIds) {
-      return named ?? this.#missing(name, nodes, path);
+    if (this.footer.hasIds && this.schema.match === 'id') {
+      return columns.byId(field.id);
     }
-    const identified = nodes.find((node) => node.id === field.id);
+    const name = this.schema.storageNames.get(field.id) ?? field.name;
+    const named = columns.byName(name);
+    if (!this.footer.hasIds) {
+      return named ?? this.#missing(name, columns, path);
+    }
+    const identified = columns.byId(field.id);
     // With names, a file with field IDs must agree on both, because Iceberg reads by ID.
-    if (this.schema.match === 'name' && identified !== named) {
+    if (identified !== named) {
       const found = named ?? identified;
       throw this.problem(
         path,
@@ -46,8 +51,12 @@ class DeltaColumnCheck extends ColumnCheck {
     return identified;
   }
 
-  #missing(name: string, nodes: readonly ParquetNode[], path: readonly string[]): undefined {
-    const similar = nodes.find((node) => node.name.toLowerCase() === name.toLowerCase());
+  #missing(name: string, columns: ColumnIndex, path: readonly string[]): undefined {
+    const lower = name.toLowerCase();
+    if (!columns.lowerNames.has(lower)) {
+      return;
+    }
+    const similar = columns.nodes.find((node) => node.name.toLowerCase() === lower);
     if (similar) {
       throw this.problem(path, `the file spells the column '${similar.name}'`);
     }
