@@ -419,3 +419,17 @@ test('rejects local URI delimiters before publishing a mirror', async (context) 
   assert.equal((await syncDeltaToIceberg(safe)).status, 'created');
   await assertSameRows(safe, mirror(safe), 1);
 });
+
+test('rebuild protects an unreadable mirror and suggests a fresh target', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await newDelta(folder);
+  await table.append(numbers(0, 10));
+  const { metadataLocation } = await syncDeltaToIceberg(folder);
+  const metadata = new URL(metadataLocation);
+  await writeFile(metadata, '{broken');
+  await assert.rejects(syncDeltaToIceberg(folder, { rebuild: true }), rejectsWith('CORRUPT_DATA', /--target/));
+  assert.equal(await readFile(metadata, 'utf8'), '{broken');
+  const target = join(folder, '_recovered');
+  await syncDeltaToIceberg(folder, { target });
+  await assertSameRows(folder, target, 10);
+});

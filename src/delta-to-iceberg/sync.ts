@@ -1,6 +1,7 @@
 import { icebergPreviewState, type IcebergPreviewState } from '../iceberg-preview.js';
 import { join } from 'node:path';
 import type { DeltaTable } from 'delta-typescript';
+import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { XTableError, countOf, defined, errorMessage, getXTableErrorCode } from '../errors.js';
@@ -159,7 +160,15 @@ class DeltaToIcebergSync {
   async run(): Promise<DeltaToIcebergDetails> {
     const { dryRun, signal } = this.settings;
     // The target loads first, so the Delta version can only be the same or newer.
-    const loaded = await this.store.load(signal);
+    const loaded = await this.store.load(signal).catch((cause: unknown) => {
+      if (!this.#rebuild || getIcebergErrorCode(cause) !== 'INVALID_METADATA') throw cause;
+      throw new XTableError(
+        'CORRUPT_DATA',
+        `Cannot verify the Iceberg mirror at ${this.store.name}: ${errorMessage(cause)}. ` +
+          'The target was left intact. Restore its metadata or sync to a new target with --target.',
+        { cause },
+      );
+    });
     const table = this.#rebuild ? undefined : loaded;
     if (loaded && this.#rebuild) {
       // Only a table that a sync made can be made again.

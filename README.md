@@ -160,7 +160,11 @@ the column.
 
 ## Distinguish a preview from a completed sync
 
-All three sync functions return a result tagged with `dryRun`. With `dryRun: true`,
+All three sync functions return a result tagged with `dryRun`. A Delta-to-Iceberg rebuild verifies the existing mirror before replacing it.
+If the Iceberg metadata is corrupt, sync to a new empty `--target` and verify
+the rows before switching readers. The damaged table stays in place.
+
+With `dryRun: true`,
 TypeScript infers `HudiToIcebergPreview`, `DeltaToIcebergPreview` or `IcebergToDeltaPreview`.
 The status and counts describe proposed changes. Target versions describe
 the existing table and can be `undefined` for a planned creation.
