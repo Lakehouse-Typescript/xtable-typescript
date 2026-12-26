@@ -1,13 +1,10 @@
-# xtable-typescript
+# XTable TypeScript — Share tables across Iceberg, Delta, and Hudi
+
+Sync Apache Hudi Copy-on-Write and Delta Lake tables to Apache Iceberg, or Iceberg to Delta Lake, with TypeScript. Write the target format’s metadata alongside the original table and keep the Parquet files in place. Row deletes carry over so both formats return the same rows.
 
 [![CI](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml)
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
-
-Read a Hudi Copy-on-Write or Delta Lake table as Apache Iceberg, or an Iceberg table as Delta Lake. `xtable-typescript`
-writes the metadata of the other format next to your table and leaves the
-Parquet data files where they are. Row deletes come along, so both formats
-return the same rows.
+Node.js 22.15.0+ · [`xtable-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 

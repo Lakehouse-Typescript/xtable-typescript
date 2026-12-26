@@ -1,4 +1,6 @@
-# XTable features
+# XTable TypeScript features
+
+[Quick start](README.md#install-and-start) · [xtable-typescript](README.md)
 
 ## Share Parquet data
 

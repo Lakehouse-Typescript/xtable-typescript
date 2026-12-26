@@ -1,7 +1,7 @@
 {
   "name": "xtable-typescript",
   "version": "0.2.0",
-  "description": "Sync Hudi Copy-on-Write and Delta Lake tables to Apache Iceberg, or Iceberg to Delta, while keeping Parquet files in place.",
+  "description": "Sync Apache Hudi Copy-on-Write and Delta Lake tables to Apache Iceberg, or Iceberg to Delta Lake, with TypeScript.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
