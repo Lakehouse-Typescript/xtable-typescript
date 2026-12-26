@@ -2,6 +2,7 @@
 
 ## Share Parquet data
 
+- [Expose a Hudi Copy-on-Write snapshot as Iceberg](docs/hudi-to-iceberg.md), including upserts and deletes, using the original Parquet files.
 - Read a Delta table through Iceberg or an Iceberg table through Delta by writing companion metadata.
 - Keep the Parquet files in place and carry over column changes, partition information and file statistics.
 

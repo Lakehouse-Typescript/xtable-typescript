@@ -7,7 +7,12 @@ export const sourceFormatProperty = 'xtable.source.format';
 export function assertOriginal(settings: Readonly<Record<string, string>>, name: string): void {
   const format = settings[sourceFormatProperty];
   if (format !== undefined) {
-    const original = format === 'ICEBERG' ? 'an Iceberg' : 'a Delta';
+    const original =
+      new Map([
+        ['ICEBERG', 'an Iceberg'],
+        ['HUDI', 'a Hudi'],
+        ['DELTA', 'a Delta'],
+      ]).get(format) ?? 'a source';
     throw new XTableError(
       'INVALID_ARGUMENT',
       `${name} is a copy of ${original} table. Sync from the original`,

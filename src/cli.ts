@@ -5,17 +5,20 @@ import process from 'node:process';
 import { catalogTable, deltaTable, deltaTableOf } from './cli-tables.js';
 import { syncDeltaToIceberg } from './delta-to-iceberg/sync.js';
 import { XTableError, countOf, errorMessage, getXTableErrorCode } from './errors.js';
+import { syncHudiToIceberg } from './hudi-to-iceberg.js';
 import { syncIcebergToDelta } from './iceberg-to-delta/sync.js';
 import type { FileChanges, IcebergLocation, SyncOptions, SyncStatus } from './types.js';
 
 const usage = `Usage: xtable delta-to-iceberg <delta table> [options]
+       xtable hudi-to-iceberg <local Copy-on-Write table> [options]
        xtable iceberg-to-delta <iceberg table> [options]
 
 A Delta table is a local directory or an s3:// location. An Iceberg table is a
 local directory, or a name such as sales.orders together with --rest.
+Hudi uses local Copy-on-Write tables and defaults to the _iceberg subfolder.
 
 Options:
-  --target <table>        Where the other format goes. Defaults to the same table folder
+  --target <table>        Destination for the other format
   --rest <url>            Iceberg REST catalog. Its token comes from ICEBERG_REST_TOKEN
   --warehouse <name>      Warehouse of the REST catalog
   --format-version <2|3>  Iceberg format version for delta-to-iceberg
@@ -45,6 +48,22 @@ interface Report extends FileChanges {
 }
 
 const commands: Readonly<Record<string, (source: string, values: Values) => Promise<Report>>> = {
+  async 'hudi-to-iceberg'(source, values) {
+    const { target } = values;
+    if (
+      values.rest !== undefined ||
+      values.warehouse !== undefined ||
+      values.rebuild ||
+      values['format-version'] !== undefined
+    ) {
+      throw new XTableError('INVALID_ARGUMENT', 'Hudi sync supports a local --target, --dry-run and --json');
+    }
+    return syncHudiToIceberg(source, {
+      dryRun: values['dry-run'],
+      signal: interrupt.signal,
+      ...(target !== undefined && { target }),
+    });
+  },
   async 'delta-to-iceberg'(source, values) {
     const version = values['format-version'];
     if (version !== undefined && version !== '2' && version !== '3') {

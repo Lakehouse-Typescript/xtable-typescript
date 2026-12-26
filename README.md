@@ -4,7 +4,7 @@
 
 Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
-Read one lake table as both Delta Lake and Apache Iceberg. `xtable-typescript`
+Read a Hudi Copy-on-Write or Delta Lake table as Apache Iceberg, or an Iceberg table as Delta Lake. `xtable-typescript`
 writes the metadata of the other format next to your table and leaves the
 Parquet data files where they are. Row deletes come along, so both formats
 return the same rows.
@@ -53,6 +53,20 @@ try {
 ```
 
 [Add Spark to the example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to filter the Delta rows before the sync.
+
+### Read a Hudi snapshot through Iceberg
+
+Add Hudi to a project that uses XTable. The Delta and Iceberg commands work with the base install.
+
+```sh
+npm install hudi-typescript
+npx xtable hudi-to-iceberg /lake/orders --dry-run
+npx xtable hudi-to-iceberg /lake/orders
+```
+
+This creates an Iceberg v2 mirror in `/lake/orders/_iceberg` that references
+the live Parquet files. Rerun the command after a Hudi commit to pick up
+upserts and deletes. [Try the local example and review file retention](docs/hudi-to-iceberg.md).
 
 ### Sync an existing table
 
@@ -138,8 +152,8 @@ the column.
 
 ## Distinguish a preview from a completed sync
 
-Both sync functions return a result tagged with `dryRun`. With `dryRun: true`,
-TypeScript infers `DeltaToIcebergPreview` or `IcebergToDeltaPreview`.
+All three sync functions return a result tagged with `dryRun`. With `dryRun: true`,
+TypeScript infers `HudiToIcebergPreview`, `DeltaToIcebergPreview` or `IcebergToDeltaPreview`.
 The status and counts describe proposed changes. Target versions describe
 the existing table and can be `undefined` for a planned creation.
 

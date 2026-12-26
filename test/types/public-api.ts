@@ -2,8 +2,19 @@ import { S3Storage } from 'delta-typescript/s3';
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import { localFileIO } from 'iceberg-typescript/storage';
-import { getXTableErrorCode, syncDeltaToIceberg, syncIcebergToDelta } from '../../src/index.js';
-import type { DeltaToIcebergResult, IcebergToDeltaResult, XTableErrorCode } from '../../src/index.js';
+import {
+  getXTableErrorCode,
+  syncHudiToIceberg,
+  syncDeltaToIceberg,
+  syncIcebergToDelta,
+} from '../../src/index.js';
+import type {
+  HudiToIcebergPreview,
+  HudiToIcebergResult,
+  DeltaToIcebergResult,
+  IcebergToDeltaResult,
+  XTableErrorCode,
+} from '../../src/index.js';
 
 const rest = await RestCatalog.connect('http://localhost:8181', { fileIO: () => localFileIO });
 const sql = await SQLiteCatalog.open('catalog.db', { name: 'lake', warehouse: '/lake' });
@@ -53,3 +64,14 @@ if (reverse.targetState === 'existing') {
   const missing: undefined = reverse.version;
   void missing;
 }
+
+const hudiPlan: HudiToIcebergPreview = await syncHudiToIceberg('/lake/hudi', { dryRun: true });
+if (hudiPlan.targetState === 'existing') {
+  hudiPlan.metadataLocation.toUpperCase();
+} else {
+  const missing: undefined = hudiPlan.snapshotId;
+  void missing;
+}
+export const hudiSync: HudiToIcebergResult = await syncHudiToIceberg('/lake/hudi', { signal });
+// @ts-expect-error A read-only plan is distinct from a completed sync.
+export const hudiApplied: HudiToIcebergResult = hudiPlan;

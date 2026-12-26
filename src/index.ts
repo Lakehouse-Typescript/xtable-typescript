@@ -1,3 +1,5 @@
+export { syncHudiToIceberg } from './hudi-to-iceberg.js';
+export type { HudiToIcebergOptions, HudiToIcebergPreview, HudiToIcebergResult } from './hudi-to-iceberg.js';
 export { syncDeltaToIceberg } from './delta-to-iceberg/sync.js';
 export type {
   DeltaToIcebergOptions,

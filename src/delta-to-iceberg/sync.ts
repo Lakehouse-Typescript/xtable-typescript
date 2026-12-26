@@ -1,3 +1,4 @@
+import { icebergPreviewState, type IcebergPreviewState } from '../iceberg-preview.js';
 import { join } from 'node:path';
 import type { DeltaTable } from 'delta-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
@@ -63,14 +64,7 @@ type Settings = Checked<DeltaToIcebergOptions>;
 const week = 604_800_000;
 
 /** A read-only plan. Version fields describe the target before the proposed changes. */
-export type DeltaToIcebergPreview = DeltaToIcebergDetails & { readonly dryRun: true } & (
-    | {
-        readonly targetState: 'missing';
-        readonly metadataLocation: undefined;
-        readonly snapshotId: undefined;
-      }
-    | { readonly targetState: 'existing'; readonly metadataLocation: string }
-  );
+export type DeltaToIcebergPreview = DeltaToIcebergDetails & IcebergPreviewState;
 export type DeltaToIcebergResult = DeltaToIcebergDetails & { readonly dryRun: false };
 
 /** Makes a Delta table readable as an Iceberg table by writing Iceberg metadata for its files. */
@@ -99,9 +93,7 @@ export async function syncDeltaToIceberg(
   if (!settings.dryRun) {
     return { ...details, dryRun: false };
   }
-  return details.metadataLocation === undefined
-    ? { ...details, dryRun: true, targetState: 'missing', metadataLocation: undefined, snapshotId: undefined }
-    : { ...details, dryRun: true, targetState: 'existing', metadataLocation: details.metadataLocation };
+  return { ...details, ...icebergPreviewState(details.metadataLocation) };
 }
 
 function checkOptions(options: DeltaToIcebergOptions): Settings {

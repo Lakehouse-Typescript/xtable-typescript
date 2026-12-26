@@ -4,7 +4,11 @@ import { ColumnCheck } from '../parquet/readable.js';
 import type { SchemaPlan } from './schema.js';
 
 /** Checks that a file reads the same through Delta column rules and Iceberg field IDs. */
-export function checkReadable(footer: ParquetFooter, path: string, schema: SchemaPlan): ColumnCheck {
+export function checkReadable(
+  footer: ParquetFooter,
+  path: string,
+  schema: Pick<SchemaPlan, 'fields' | 'storageNames' | 'match'>,
+): ColumnCheck {
   const check = new DeltaColumnCheck(footer, path, schema);
   check.struct(schema.fields, footer.columns, []);
   return check;
