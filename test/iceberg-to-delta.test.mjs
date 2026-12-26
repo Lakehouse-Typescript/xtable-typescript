@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, rename } from 'node:fs/promises';
+import { cp, readFile, rename, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FileStorage, openTable } from 'delta-typescript';
@@ -280,4 +280,23 @@ test('serializes syncs that run at the same time', async (context) => {
   assert.equal(results.filter(({ status }) => status !== 'up-to-date').length, 1);
   assert.equal((await openTable(folder)).version, 0n);
   await assertSameRows(folder, folder, 10);
+});
+
+test('a directory copy cannot silently sync to the original location', async (context) => {
+  const root = await temporaryFolder(context);
+  const source = join(root, 'source');
+  const copy = join(root, 'copy');
+  const alias = join(root, 'alias');
+  await (await newIceberg(source)).append(numbers(0, 3));
+  await cp(source, copy, { recursive: true });
+  await syncIcebergToDelta(source);
+  const before = await filesBelow(source, /.*/);
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncIcebergToDelta(copy, { dryRun }), rejectsWith('TARGET_MISMATCH', /target/));
+  }
+  assert.deepEqual(await filesBelow(source, /.*/), before);
+  await symlink(source, alias, 'junction');
+  assert.equal((await syncIcebergToDelta(alias)).status, 'up-to-date');
+  assert.equal((await syncIcebergToDelta(copy, { target: copy })).status, 'created');
+  await assertSameRows(new FileStorage(copy, { allowExternalFiles: true }), copy, 3);
 });

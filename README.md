@@ -92,6 +92,14 @@ npx xtable iceberg-to-delta /lake/events
 Run the same command again after new writes. It brings over what changed since
 the last run, and prints `Up to date` when there is nothing to do.
 
+For local mirrors, avoid `#`, `?`, tabs and line breaks in file and folder
+names. Iceberg readers disagree on how to interpret those paths. XTable
+rejects them before writing the mirror.
+
+When a local Iceberg directory and its declared location differ, pass
+`{ target: deltaFolder }` to `syncIcebergToDelta`. A directory copy may
+still point to files in the original table.
+
 ## Use the TypeScript API
 
 ```ts

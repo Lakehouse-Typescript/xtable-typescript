@@ -405,3 +405,17 @@ test('copies an empty table and one with every row removed', async (context) => 
   await assertSameRows(folder, mirror(folder), 0);
   assert.deepEqual((await openTable(folder)).schema.fields.length, Object.keys(deltaColumns).length);
 });
+
+test('rejects local URI delimiters before publishing a mirror', async (context) => {
+  const root = await temporaryFolder(context);
+  for (const name of ['a#b', 'a?b']) {
+    const folder = join(root, name);
+    await (await newDelta(folder)).append(numbers(0, 1));
+    await assert.rejects(syncDeltaToIceberg(folder), rejectsWith('INVALID_ARGUMENT', /local path/i));
+    assert.ok(!(await readdir(folder)).includes('_iceberg'));
+  }
+  const safe = join(root, 'Hà Nội %20');
+  await (await newDelta(safe)).append(numbers(0, 1));
+  assert.equal((await syncDeltaToIceberg(safe)).status, 'created');
+  await assertSameRows(safe, mirror(safe), 1);
+});

@@ -4,11 +4,23 @@ import { XTableError } from './errors.js';
 
 const scheme = /^[a-z][a-z\d+.-]*:/i;
 
+// URL readers strip query strings and fragments. Escaping the delimiter
+// would instead name a different file for readers that keep escapes literal.
+function checkLocalPath(path: string): void {
+  if (/[?#\t\r\n]/.test(path)) {
+    throw new XTableError(
+      'INVALID_ARGUMENT',
+      `Use a local path without #, ?, tabs or line breaks for an interoperable mirror: ${path}`,
+    );
+  }
+}
+
 /**
  * Writes a local path as an Iceberg location. Engines disagree on percent escapes in `file:///`
  * URLs, so a path that needs escaping keeps its plain spelling behind a bare `file:`.
  */
 export function localLocation(path: string): string {
+  checkLocalPath(path);
   const plain = sep === '\\' ? `/${path.replaceAll('\\', '/')}` : path;
   const url = pathToFileURL(path);
   return url.host || url.pathname === plain ? url.href : `file:${plain}`;
@@ -27,6 +39,7 @@ export function localDirectory(location: string | URL): string {
       `Object storage needs a storage adapter or a catalog, received ${text}`,
     );
   }
+  checkLocalPath(text);
   return resolve(fileURLToPath(text));
 }
 
@@ -77,6 +90,7 @@ export function storageKey(uri: string): string {
 /** Turns an absolute URI from the Delta log into an Iceberg location. */
 export function externalLocation(uri: string): string {
   if (/^file:/i.test(uri)) {
+    checkLocalPath(uri);
     return localLocation(fileURLToPath(uri.replace(/^file:\/(?!\/)/i, 'file:///')));
   }
   return decodeDeltaPath(uri);

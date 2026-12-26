@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import type { DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { deltaStore } from '../delta-store.js';
@@ -96,7 +97,7 @@ class IcebergToDeltaSync {
     const early = location === undefined ? undefined : deltaStore(location);
     const before = await early?.openIfPresent();
     const table = await this.#open();
-    const target = early ?? deltaStore(defaultTarget(table));
+    const target = early ?? deltaStore(await defaultTarget(this.source, table));
     const delta = early ? before : await target.openIfPresent();
     const state = delta && readMirrorState(delta, target);
     if (delta && state && !rebuild) {
@@ -194,13 +195,24 @@ class IcebergToDeltaSync {
   }
 }
 
-function defaultTarget(table: IcebergTable): string {
+async function defaultTarget(source: IcebergStore, table: IcebergTable): Promise<string> {
   const [path] = localPaths(table.location());
   if (path === undefined) {
     throw new XTableError(
       'INVALID_ARGUMENT',
       `Pass a target with a storage adapter to write a Delta log to ${table.location()}`,
     );
+  }
+  if (source.location !== undefined && source.name !== path) {
+    // A directory copy still names the old root. Never read its Delta log
+    // or publish there unless the caller supplied that target explicitly.
+    const actual = await realpath(path).catch(() => undefined);
+    if (actual === undefined || actual !== (await realpath(source.name))) {
+      throw new XTableError(
+        'TARGET_MISMATCH',
+        `${source.name} declares ${table.location()} as its Iceberg location. Pass an explicit Delta target.`,
+      );
+    }
   }
   return path;
 }
