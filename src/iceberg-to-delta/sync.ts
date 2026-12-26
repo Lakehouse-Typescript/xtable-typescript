@@ -1,9 +1,9 @@
 import { realpath } from 'node:fs/promises';
-import type { DeltaTable } from 'delta-typescript';
+import { getDeltaErrorCode, type DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { deltaStore } from '../delta-store.js';
 import type { DeltaStore } from '../delta-store.js';
-import { XTableError, countOf } from '../errors.js';
+import { XTableError, countOf, errorMessage } from '../errors.js';
 import { icebergStore } from '../iceberg-store.js';
 import type { IcebergStore } from '../iceberg-store.js';
 import { stringifyJson } from '../json.js';
@@ -95,10 +95,10 @@ class IcebergToDeltaSync {
     const location = this.settings.target;
     // The target loads first, so the snapshot can only be the same or newer.
     const early = location === undefined ? undefined : deltaStore(location);
-    const before = await early?.openIfPresent();
+    const before = early && await this.#openTarget(early);
     const table = await this.#open();
     const target = early ?? deltaStore(await defaultTarget(this.source, table));
-    const delta = early ? before : await target.openIfPresent();
+    const delta = early ? before : await this.#openTarget(target);
     const state = delta && readMirrorState(delta, target);
     if (delta && state && !rebuild) {
       assertSameSource(table, state, target);
@@ -116,6 +116,20 @@ class IcebergToDeltaSync {
     const version = await this.#commit(table, target, delta, state, plan);
     plan.warnings.push(...(await maintainLog(target, version, this.settings)));
     return result(status, table, version, plan);
+  }
+
+  async #openTarget(target: DeltaStore): Promise<DeltaTable | undefined> {
+    try {
+      return await target.openIfPresent();
+    } catch (cause) {
+      if (!this.settings.rebuild || getDeltaErrorCode(cause) !== 'INVALID_METADATA') throw cause;
+      throw new XTableError(
+        'CORRUPT_DATA',
+        'Cannot verify the Delta mirror at ' + target.location + ': ' + errorMessage(cause) + '. ' +
+          'The target was left intact. Restore its metadata or sync to a new target with --target.',
+        { cause },
+      );
+    }
   }
 
   async #open(): Promise<IcebergTable> {

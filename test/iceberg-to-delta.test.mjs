@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, readFile, rename, symlink } from 'node:fs/promises';
+import { cp, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FileStorage, openTable } from 'delta-typescript';
@@ -299,4 +299,20 @@ test('a directory copy cannot silently sync to the original location', async (co
   assert.equal((await syncIcebergToDelta(alias)).status, 'up-to-date');
   assert.equal((await syncIcebergToDelta(copy, { target: copy })).status, 'created');
   await assertSameRows(new FileStorage(copy, { allowExternalFiles: true }), copy, 3);
+});
+
+test('rebuild preserves unreadable Delta targets and explains recovery', async (context) => {
+  const folder = await temporaryFolder(context);
+  const source = await newIceberg(folder);
+  await source.append(numbers(0, 10));
+  await syncIcebergToDelta(folder);
+  const commit = join(folder, '_delta_log', '00000000000000000000.json');
+  await writeFile(commit, '{broken');
+  for (const target of [undefined, folder]) {
+    await assert.rejects(syncIcebergToDelta(folder, { target, rebuild: true }), rejectsWith('CORRUPT_DATA', /--target/));
+    assert.equal(await readFile(commit, 'utf8'), '{broken');
+  }
+  const target = join(folder, '_recovered');
+  await syncIcebergToDelta(folder, { target });
+  await assertSameRows(new FileStorage(target, { allowExternalFiles: true }), folder, 10);
 });
