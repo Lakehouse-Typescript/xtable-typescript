@@ -214,5 +214,16 @@ python3 -m venv /tmp/xtable-interop
 PYTHON=/tmp/xtable-interop/bin/python npm run check:interop
 ```
 
+### Trace column names across schema changes
+
+The mapping fixtures keep a dropped column’s name until another column uses
+it. Columns found only in a file receive IDs outside the table’s active
+range.
+
+```sh
+npm run build
+node --test test/name-mapping.test.mjs
+```
+
 [lh-pkg]: https://www.npmjs.com/package/xtable-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
