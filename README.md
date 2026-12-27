@@ -29,7 +29,8 @@ npm install delta-typescript iceberg-typescript
 
 Save `mirror.mjs` and run `node mirror.mjs`. It prints `created`, `42n`, and
 `up-to-date`. The first sync creates Iceberg metadata in `_iceberg` and
-the scan reads the ID from the shared Parquet file. The second sync sees
+the scan requests only `id` from the shared Parquet file. Add `region` to
+`columns` to read both fields. The second sync sees
 the same Delta version, so it can reuse the mirror. The example removes the
 temporary directory at the end.
 
@@ -43,11 +44,11 @@ import { syncDeltaToIceberg } from 'xtable-typescript';
 
 const path = await mkdtemp(join(tmpdir(), 'xtable-'));
 try {
-  const orders = await createTable(path, s.struct({ id: s.long() }));
-  await orders.append([{ id: 42n }]);
+  const orders = await createTable(path, s.struct({ id: s.long(), region: s.string() }));
+  await orders.append([{ id: 42n, region: 'EU' }]);
   console.log((await syncDeltaToIceberg(path)).status);
   const mirror = await LocalTable.open(join(path, '_iceberg'));
-  for await (const row of mirror.scan()) console.log(row.id);
+  for await (const row of mirror.scan({ columns: ['id'] })) console.log(row.id);
   console.log((await syncDeltaToIceberg(path)).status);
 } finally {
   await rm(path, { recursive: true, force: true });
