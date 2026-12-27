@@ -6,7 +6,7 @@ Sync Apache Hudi Copy-on-Write and Delta Lake tables to Apache Iceberg, or Icebe
 
 Node.js 22.15.0+ · [`xtable-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#install-and-start) · [TypeScript API](#use-the-typescript-api) · [Resume a sync](#resume-an-interrupted-sync) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 ## Install and start
 
@@ -20,8 +20,9 @@ npm install xtable-typescript
 
 ### Try it with sample data
 
-The CLI works with an existing table. To create your own input and inspect
-the result, install the two libraries imported by this example.
+For an existing table, use the CLI. To follow the example below, add the
+Delta writer and Iceberg reader alongside XTable. All three packages run
+locally against one temporary directory.
 
 ```sh
 npm install delta-typescript iceberg-typescript
@@ -95,9 +96,9 @@ npx xtable iceberg-to-delta /lake/events
 Run the same command again after new writes. It brings over what changed since
 the last run, and prints `Up to date` when there is nothing to do.
 
-For local mirrors, avoid `#`, `?`, tabs and line breaks in file and folder
-names. Iceberg readers disagree on how to interpret those paths. XTable
-rejects them before writing the mirror.
+For portable local mirrors, choose names such as `events/part-001.parquet`.
+XTable checks file and folder names before writing. Rename paths containing
+`#`, `?`, tabs or line breaks so Iceberg readers interpret them consistently.
 
 When a local Iceberg directory and its declared location differ, pass
 `{ target: deltaFolder }` to `syncIcebergToDelta`. A directory copy may

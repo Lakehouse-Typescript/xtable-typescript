@@ -28,6 +28,8 @@
   "engines": {
     "node": ">=22.15.0"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -36,7 +38,8 @@
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "xtable": "dist/cli.js",

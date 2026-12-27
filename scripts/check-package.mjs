@@ -26,7 +26,9 @@ const files = new Set(JSON.parse(result.stdout)[0].files.map(({ path }) => path)
 const links = [...readFileSync(resolve(root, 'README.md'), 'utf8').matchAll(/\]\((?!https?:|#)([^)#]+)/g)];
 const expected = [
   ...Object.values(manifest.bin),
-  ...Object.values(manifest.exports).flatMap((entry) => Object.values(entry)),
+  ...Object.values(manifest.exports).flatMap((entry) =>
+    typeof entry === 'string' ? [entry] : Object.values(entry),
+  ),
   ...links.map(([, path]) => path),
   'LICENSE',
 ].map((path) => path.replace(/^\.\//, ''));
