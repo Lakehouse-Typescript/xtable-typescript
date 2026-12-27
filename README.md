@@ -194,10 +194,11 @@ fresh `--target` and verify the rows before switching readers.
 
 ## Narrow caught errors
 
-Import `isXTableError` from `xtable-typescript/errors` to narrow a caught value.
-`isXTableError(error, 'TARGET_CHANGED')` checks the class and the exact
-`code`. Pass several values to handle a group, or just the error to
-match the whole class. Use `getXTableErrorCode` for errors from another bundle.
+Import `isXTableError` from `xtable-typescript` or `xtable-typescript/errors`
+to narrow a caught value. `isXTableError(error, 'TARGET_CHANGED')` checks the
+class and the exact `code`. Pass several values to handle a group, or just the
+error to match the whole class. Use `getXTableErrorCode` for errors from
+another bundle.
 
 ## Development
 

@@ -24,3 +24,4 @@ export type {
 } from './types.js';
 export { XTableError, getXTableErrorCode } from './errors.js';
 export type { XTableErrorCode } from './errors.js';
+export { isXTableError } from './error-catalog.js';
