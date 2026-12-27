@@ -25,8 +25,8 @@ Options:
   --rest <url>            Iceberg REST catalog. Its token comes from ICEBERG_REST_TOKEN
   --warehouse <name>      Warehouse of the REST catalog
   --format-version <2|3>  Iceberg format version for delta-to-iceberg
-  --rebuild               Make the metadata of the target again from the current source
-  --dry-run               Check every file and report the changes without writing
+  --rebuild               Rebuild a Delta-to-Iceberg or Iceberg-to-Delta mirror
+  --dry-run               Validate and report planned changes in a read-only preview
   --json                  Print the result as JSON
   --version               Print the version
   -h, --help              Print this help

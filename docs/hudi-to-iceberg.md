@@ -46,6 +46,11 @@ the counts of added and removed files before any metadata is written.
 Use `target` or `--target` to put the mirror outside the Hudi directory.
 XTable checks ownership and the last synced snapshot before updating it.
 
+The first sync publishes the file list and source instant together. After
+an interruption, repeat the sync to pick up the latest completed Hudi write.
+When moving a mirror, choose an empty target so the metadata points to the
+new directory.
+
 ## Choose a source and retain its files
 
 Use a local Copy-on-Write table with a stable schema and self-contained

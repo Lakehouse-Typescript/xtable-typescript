@@ -10,8 +10,10 @@ import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import { createIcebergRestHandler } from 'iceberg-typescript/server';
 import { localFileIO } from 'iceberg-typescript/storage';
-import { syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
+import { IcebergTable } from 'iceberg-typescript/table';
+import { syncDeltaToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
 import {
+  deltaSchema,
   icebergColumns,
   icebergSchema,
   newDelta,
@@ -90,6 +92,169 @@ test('keeps Iceberg tables in SQL and REST catalogs', async (context) => {
     );
     assert.equal(results.filter(({ status }) => status === 'updated').length, 1);
     await same();
+  }
+});
+
+test('catalog registration publishes a complete snapshot even when the response gets lost', async (context) => {
+  const root = await temporaryFolder(context);
+  const { sql: catalog } = await startCatalogs(context, root);
+  const table = { namespace: ['sales'], name: 'registered' };
+  const folder = join(root, 'sales', 'delta-source');
+  const source = await (await newDelta(folder)).append(numbers(0, 6));
+  const current = await source.delete({ where: (row) => row.id === 1n });
+  const register = catalog.registerTable.bind(catalog);
+  const lost = context.mock.method(catalog, 'registerTable', async (id, location, options) => {
+    const draft = await IcebergTable.fromMetadata(location, localFileIO);
+    assert.deepEqual(await rowsOf(draft), await rowsOf(current));
+    assert.equal(draft.properties()['xtable.source.version'], String(current.version));
+    await register(id, location, options);
+    throw new XTableError('UNREADABLE_FILE', 'lost registration response');
+  });
+  const target = { catalog, table };
+  await assert.rejects(syncDeltaToIceberg(folder, { target }), /lost registration response/);
+  lost.mock.restore();
+  assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'up-to-date');
+  assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(current));
+});
+
+test('repeated registration after a lost response keeps the accepted metadata and deletes', async (context) => {
+  const root = await temporaryFolder(context);
+  const { sql: catalog } = await startCatalogs(context, root);
+  const table = { namespace: ['sales'], name: 'orders' };
+  const folder = join(root, 'sales', 'orders');
+  const source = await (await newDelta(folder)).append(numbers(0, 6));
+  const current = await source.delete({ where: (row) => row.id === 1n });
+  const register = catalog.registerTable.bind(catalog);
+  context.mock.method(catalog, 'registerTable', async (...args) => {
+    await register(...args);
+    return register(...args);
+  });
+  const target = { catalog, table };
+  const result = await syncDeltaToIceberg(folder, { target });
+  assert.equal(result.sourceVersion, current.version);
+  assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(current));
+  assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'up-to-date');
+});
+
+test('SQL and REST rebuilds keep the old catalog pointer until commit', async (context) => {
+  const root = await temporaryFolder(context);
+  const catalogs = await startCatalogs(context, root);
+  for (const name of ['sql', 'rest']) {
+    const catalog = catalogs[name];
+    const table = { namespace: ['sales'], name: `rebuild_${name}` };
+    const folder = join(root, 'sales', table.name);
+    const target = { catalog, table };
+    const source = await (await newDelta(folder)).append(numbers(0, 5));
+    const before = await syncDeltaToIceberg(folder, { target });
+    for (const dryRun of [true, false]) {
+      await assert.rejects(
+        syncDeltaToIceberg(folder, { target, rebuild: true, dryRun, formatVersion: 2 }),
+        rejectsWith('UNSUPPORTED_FEATURE', /--target/),
+      );
+    }
+    const updated = await source.delete({ where: (row) => row.id === 2n });
+    const replace = catalog.replaceTransaction.bind(catalog);
+    const fault = context.mock.method(catalog, 'replaceTransaction', (id, definition, work, ...options) =>
+      replace(
+        id,
+        definition,
+        async (transaction) => {
+          await work(transaction);
+          const original = await catalog.loadTable(table);
+          assert.equal(original.metadataLocation, before.metadataLocation);
+          assert.deepEqual(await rowsOf(original), await rowsOf(source));
+          throw new Error('interrupted before catalog commit');
+        },
+        ...options,
+      ),
+    );
+    const rebuild = { target, rebuild: true };
+    await assert.rejects(syncDeltaToIceberg(folder, rebuild), /interrupted before catalog commit/);
+    fault.mock.restore();
+    const preview = await syncDeltaToIceberg(folder, { ...rebuild, dryRun: true });
+    assert.equal(preview.targetState, 'existing');
+    assert.equal(preview.metadataLocation, before.metadataLocation);
+    await syncDeltaToIceberg(folder, rebuild);
+    assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(updated));
+    assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'up-to-date');
+  }
+});
+
+test('SQL and REST rebuilds retain field IDs through a Delta rename and delete', async (context) => {
+  const root = await temporaryFolder(context);
+  const catalogs = await startCatalogs(context, root);
+  for (const name of ['sql', 'rest']) {
+    const catalog = catalogs[name];
+    const table = { namespace: ['sales'], name: `rename_${name}` };
+    const folder = join(root, 'sales', table.name);
+    const target = { catalog, table };
+    const orders = await newDelta(folder, { columnMapping: 'name', partitionBy: ['part'] });
+    const source = await orders.append(numbers(0, 8));
+    await syncDeltaToIceberg(folder, { target });
+    const before = await catalog.loadTable(table);
+    const id = before.schema.fields.find((field) => field.name === 'text').id;
+    let updated = await source.renameColumn('text', 'description');
+    updated = await updated.addColumns(deltaSchema({ quantity: 'integer' }).fields);
+    updated = await updated.delete({ where: (row) => row.id === 1n });
+    const options = { target, rebuild: true };
+    const preview = await syncDeltaToIceberg(folder, { ...options, dryRun: true });
+    const result = await syncDeltaToIceberg(folder, options);
+    assert.equal(preview.schemaChanged, true);
+    assert.equal(preview.filesAdded, result.filesAdded);
+    assert.equal(result.filesAdded, updated.files().length);
+    const after = await catalog.loadTable(table);
+    assert.equal(after.uuid(), before.uuid());
+    assert.equal(after.schema.fields.find((field) => field.name === 'description').id, id);
+    assert.deepEqual(await rowsOf(after), await rowsOf(updated));
+    assert.deepEqual(await rowsOf(before), await rowsOf(source));
+    assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'up-to-date');
+    const appended = await updated.append([{ id: 9n, part: 'p1', description: 'new', quantity: 42 }]);
+    assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'updated');
+    assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(appended));
+  }
+});
+
+test('a catalog without replacement transactions keeps the existing mirror on preview and rebuild', async (context) => {
+  const root = await temporaryFolder(context);
+  const { sql } = await startCatalogs(context, root);
+  const folder = join(root, 'sales', 'orders');
+  const table = { namespace: ['sales'], name: 'orders' };
+  const source = await (await newDelta(folder)).append(numbers(0, 6));
+  const catalog = {
+    loadTable: sql.loadTable.bind(sql),
+    registerTable: sql.registerTable.bind(sql),
+    createTable: sql.createTable.bind(sql),
+    dropTable: context.mock.fn(),
+  };
+  const target = { catalog, table };
+  const original = await syncDeltaToIceberg(folder, { target });
+  for (const dryRun of [true, false]) {
+    await assert.rejects(
+      syncDeltaToIceberg(folder, { target, rebuild: true, dryRun }),
+      rejectsWith('UNSUPPORTED_FEATURE', /--target/),
+    );
+  }
+  assert.equal(catalog.dropTable.mock.callCount(), 0);
+  const current = await catalog.loadTable(table);
+  assert.equal(current.metadataLocation, original.metadataLocation);
+  assert.deepEqual(await rowsOf(current), await rowsOf(source));
+});
+
+test('new mirrors respect an explicit SQL or REST catalog location', async (context) => {
+  const root = await temporaryFolder(context);
+  const catalogs = await startCatalogs(context, root);
+  for (const name of ['sql', 'rest']) {
+    const catalog = catalogs[name];
+    const table = { namespace: ['sales'], name: `placed_${name}` };
+    const folder = join(root, 'sales', `source_${name}`);
+    const location = pathToFileURL(join(root, 'sales', `placed_${name}_mirror`)).href;
+    const target = { catalog, table, location };
+    const source = await newDelta(folder);
+    const first = await syncDeltaToIceberg(folder, { target });
+    const mirror = await catalog.loadTable(table);
+    assert.equal(mirror.metadata.location, location);
+    assert.ok(first.metadataLocation.startsWith(location + '/metadata/'));
+    assert.deepEqual(await rowsOf(mirror), await rowsOf(source));
   }
 });
 

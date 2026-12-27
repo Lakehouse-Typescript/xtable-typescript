@@ -1,11 +1,12 @@
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import assert from 'node:assert/strict';
-import { readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { cp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createTable, openTable } from 'delta-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
+import { trimHistory } from '../dist/delta-to-iceberg/history.js';
 import { syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
 import {
   assertSameRows,
@@ -107,6 +108,20 @@ test('upgrades a table when it starts to need version 3', async (context) => {
   );
   assert.equal((await syncDeltaToIceberg(folder, { formatVersion: 2, rebuild: true })).formatVersion, 2);
   await assertSameRows(folder, mirror(folder), 9);
+});
+
+test('a rebuild follows the previous metadata codec and remains writable', async (context) => {
+  const folder = await temporaryFolder(context);
+  const source = await (await newDelta(folder)).append(numbers(0, 4));
+  await syncDeltaToIceberg(folder);
+  const previous = await LocalTable.open(mirror(folder));
+  await previous.updateProperties({ 'write.metadata.compression-codec': 'gzip' });
+  const result = await syncDeltaToIceberg(folder, { rebuild: true, formatVersion: 2 });
+  assert.match(result.metadataLocation, /\.gz\.metadata\.json$/);
+  assert.equal((await LocalTable.open(mirror(folder))).metadataLocation, result.metadataLocation);
+  await source.append(numbers(4, 6));
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'updated');
+  await assertSameRows(folder, mirror(folder), 6);
 });
 
 test('keeps field IDs while the schema changes', async (context) => {
@@ -252,7 +267,51 @@ test('keeps both tables in separate folders', async (context) => {
   for (const target of [folder, root, join(folder, 'iceberg'), join(folder, '_delta_log', 'x')]) {
     await assert.rejects(syncDeltaToIceberg(folder, { target }), rejectsWith('INVALID_ARGUMENT', /Keep the/));
   }
+  const alias = join(root, 'alias');
+  await symlink(folder, alias, 'junction');
+  await assert.rejects(
+    syncDeltaToIceberg(folder, { target: join(alias, 'nested', 'mirror') }),
+    rejectsWith('INVALID_ARGUMENT'),
+  );
+  assert.ok(!(await readdir(folder)).includes('nested'));
   await assert.rejects(syncDeltaToIceberg(join(root, 'none')), rejectsWith('TABLE_NOT_FOUND'));
+});
+
+test('an older copy of the Delta source cannot roll back a current mirror', async (context) => {
+  const root = await temporaryFolder(context);
+  const folder = join(root, 'source');
+  const earlier = join(root, 'earlier');
+  const target = join(root, 'mirror');
+  const table = await (await newDelta(folder)).append(numbers(0, 4));
+  await cp(folder, earlier, { recursive: true });
+  await table.append(numbers(4, 6));
+  const current = await syncDeltaToIceberg(folder, { target });
+  for (const dryRun of [true, false]) {
+    await assert.rejects(
+      syncDeltaToIceberg(earlier, { target, dryRun }),
+      rejectsWith('TARGET_MISMATCH', /version 2/),
+    );
+  }
+  assert.equal((await LocalTable.open(target)).metadataLocation, current.metadataLocation);
+  await assertSameRows(folder, target, 6);
+});
+
+test('sync validates the recorded version and protection of shared files before reporting up-to-date', async (context) => {
+  const folder = await temporaryFolder(context);
+  await (await newDelta(folder)).append(numbers(0, 3));
+  await syncDeltaToIceberg(folder);
+  const target = mirror(folder);
+  const table = await LocalTable.open(target);
+  const changed = await table.updateProperties({ 'gc.enabled': 'true' });
+  await assert.rejects(syncDeltaToIceberg(folder), rejectsWith('TARGET_CHANGED', /gc.enabled/));
+  const corrupt = await changed.updateProperties({
+    'gc.enabled': 'false',
+    'xtable.source.version': 'invalid',
+  });
+  for (const rebuild of [true, false]) {
+    await assert.rejects(syncDeltaToIceberg(folder, { rebuild }), rejectsWith('CORRUPT_DATA', /--target/));
+  }
+  assert.equal((await LocalTable.open(target)).metadataLocation, corrupt.metadataLocation);
 });
 
 test('stops when somebody else wrote to the Iceberg table', async (context) => {
@@ -285,6 +344,91 @@ test('keeps the copy when a rebuild cannot finish', async (context) => {
   await rm(join(folder, added.files()[0].path));
   await assert.rejects(syncDeltaToIceberg(folder, { rebuild: true }), rejectsWith('UNREADABLE_FILE'));
   assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 1);
+});
+
+test('a rebuild preview identifies the old snapshot and leaves it readable', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newDelta(folder)).append(numbers(0, 3));
+  const first = await syncDeltaToIceberg(folder);
+  await table.append(numbers(3, 4));
+  const before = await filesBelow(mirror(folder), /./);
+  const preview = await syncDeltaToIceberg(folder, { dryRun: true, rebuild: true, formatVersion: 2 });
+  assert.equal(preview.targetState, 'existing');
+  assert.equal(preview.status, 'created');
+  assert.equal(preview.snapshotId, first.snapshotId);
+  assert.equal(preview.metadataLocation, first.metadataLocation);
+  assert.equal(preview.formatVersion, 2);
+  assert.equal(preview.filesAdded, 2);
+  assert.deepEqual(await filesBelow(mirror(folder), /./), before);
+});
+
+test('a late rebuild failure preserves the previous mirror through retry', async (context) => {
+  const folder = await temporaryFolder(context);
+  const target = mirror(folder);
+  let table = await (await newDelta(folder)).append(numbers(0, 5));
+  await syncDeltaToIceberg(folder);
+  table = await table.append(numbers(5, 8));
+  const last = await syncDeltaToIceberg(folder);
+  const previous = await readFile(new URL(last.metadataLocation));
+  table = await table.delete({ where: (row) => row.id === 1n });
+  table = await table.addColumns(deltaSchema({ quantity: 'integer' }).fields);
+  await table.append([{ ...numbers(8, 9)[0], quantity: 42 }]);
+
+  const transaction = LocalTable.prototype.transaction;
+  const interrupt = context.mock.method(LocalTable.prototype, 'transaction', async function (...args) {
+    await transaction.apply(this, args);
+    assert.equal((await LocalTable.open(target)).metadataLocation, last.metadataLocation);
+    throw new Error('interrupted after staging');
+  });
+  await assert.rejects(syncDeltaToIceberg(folder, { rebuild: true }), /interrupted after staging/);
+  interrupt.mock.restore();
+  assert.deepEqual(await readFile(new URL(last.metadataLocation)), previous);
+  const original = await LocalTable.open(target);
+  assert.equal(original.currentSnapshot()['snapshot-id'], last.snapshotId);
+  assert.equal((await Array.fromAsync(original.scan())).length, 8);
+
+  const rebuilt = await syncDeltaToIceberg(folder, { rebuild: true });
+  const current = await LocalTable.open(target);
+  assert.equal(current.metadataVersion, original.metadataVersion + 1);
+  assert.equal(current.metadataLocation, rebuilt.metadataLocation);
+  assert.equal(current.metadata.snapshots.length, 1);
+  assert.deepEqual(current.metadata['metadata-log'] ?? [], []);
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+  await assertSameRows(folder, target, 8);
+});
+
+test('history expires through the latest unreadable snapshot across repeated schemas', async () => {
+  const now = Date.now();
+  const metadata = {
+    'format-version': 2,
+    'current-snapshot-id': 4n,
+    'current-schema-id': 1,
+    properties: { 'schema.name-mapping.default': JSON.stringify([{ 'field-id': 2, names: ['id'] }]) },
+    schemas: [0, 1].map((id) => ({
+      'schema-id': id,
+      type: 'struct',
+      fields: [{ id: id + 1, name: 'id', required: false, type: 'long' }],
+    })),
+    snapshots: [0, 1, 0, 1, 1]
+      .map((id, index) => ({
+        'snapshot-id': BigInt(index),
+        'schema-id': id,
+        'timestamp-ms': now - (4 - index) * 1000,
+      }))
+      .reverse(),
+  };
+  const table = { metadata };
+  const store = {
+    io: {},
+    expire: async (original, cutoff) => {
+      assert.equal(original, table);
+      assert.equal(cutoff, now - 1999);
+      return { metadata: { ...metadata, snapshots: metadata.snapshots.slice(0, 2) } };
+    },
+  };
+  const retained = await trimHistory(table, store, { retentionMs: 60_000 });
+  assert.equal(retained.metadata.snapshots.length, 2);
+  assert.equal(await trimHistory(retained, store, { retentionMs: 60_000 }), retained);
 });
 
 test('forgets snapshots after the retention time', async (context) => {

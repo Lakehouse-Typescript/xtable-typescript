@@ -31,7 +31,10 @@ export function creationProperties(delta: DeltaTable): Record<string, string> {
   };
 }
 
-export function syncProperties(delta: DeltaTable, table: IcebergTable): Record<string, string> {
+export function syncProperties(
+  delta: DeltaTable,
+  table: IcebergTable<string | undefined>,
+): Record<string, string> {
   const snapshot = table.currentSnapshot();
   return {
     [properties.sourceId]: delta.metadata.id,
@@ -51,13 +54,19 @@ export function snapshotSummary(delta: DeltaTable): Record<string, string> {
 export function readTargetState(table: IcebergTable, store: IcebergStore): TargetState {
   const values = table.properties();
   const sourceId = values[properties.sourceId];
-  if (values[properties.sourceFormat] !== 'DELTA' || sourceId === undefined) {
+  if (values[properties.sourceFormat] !== 'DELTA' || !sourceId) {
     throw new XTableError(
       'TARGET_MISMATCH',
       `${store.name} is an Iceberg table of its own, not a copy of a Delta table`,
     );
   }
   const version = values[properties.sourceVersion];
+  if (version !== undefined && !/^(?:0|[1-9]\d*)$/.test(version)) {
+    throw new XTableError(
+      'CORRUPT_DATA',
+      `Invalid Delta version in ${store.name}. Restore the mirror metadata or choose a new --target.`,
+    );
+  }
   return {
     sourceId,
     sourceVersion: version === undefined ? undefined : BigInt(version),
@@ -67,11 +76,20 @@ export function readTargetState(table: IcebergTable, store: IcebergStore): Targe
 
 /** Refuses a table with rows that another writer added or removed. */
 export function assertOnlyRewritten(table: IcebergTable, store: IcebergStore): void {
+  if (table.properties()['gc.enabled'] !== 'false') {
+    throw new XTableError(
+      'TARGET_CHANGED',
+      `Restore gc.enabled=false on ${store.name} to protect the shared data files`,
+    );
+  }
   const synced = table.properties()[properties.snapshotId] ?? '';
+  let id = currentId(table);
+  if (id === synced) {
+    return;
+  }
   const snapshots = new Map(
     table.metadata.snapshots?.map((snapshot) => [String(snapshot['snapshot-id']), snapshot]),
   );
-  let id = currentId(table);
   while (id !== synced) {
     const snapshot = snapshots.get(id);
     if (snapshot?.summary?.operation !== 'replace') {
@@ -99,6 +117,12 @@ export async function assertSameSource(
   store: IcebergStore,
 ): Promise<void> {
   if (state.sourceId === delta.metadata.id) {
+    if (state.sourceVersion !== undefined && state.sourceVersion > delta.version) {
+      throw new XTableError(
+        'TARGET_MISMATCH',
+        `${store.name} already mirrors Delta version ${state.sourceVersion}. The source only has version ${delta.version}. Check the source or sync with rebuild to replace the mirror.`,
+      );
+    }
     return;
   }
   const synced = await versionIfPresent(delta, state.sourceVersion);

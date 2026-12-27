@@ -3,7 +3,8 @@ import { getDeltaErrorCode, type DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { deltaStore } from '../delta-store.js';
 import type { DeltaStore } from '../delta-store.js';
-import { XTableError, countOf, errorMessage } from '../errors.js';
+import type { DeletedRows } from '../deletion-vectors.js';
+import { XTableError, countOf, errorMessage, getXTableErrorCode } from '../errors.js';
 import { icebergStore } from '../iceberg-store.js';
 import type { IcebergStore } from '../iceberg-store.js';
 import { stringifyJson } from '../json.js';
@@ -80,6 +81,7 @@ export async function syncIcebergToDelta(
 }
 
 interface SyncPlan extends CommitPlan {
+  readonly deleted: ReadonlyMap<string, DeletedRows>;
   readonly schemaChanged: boolean;
   readonly warnings: string[];
 }
@@ -92,19 +94,13 @@ class IcebergToDeltaSync {
 
   async run(): Promise<IcebergToDeltaDetails> {
     const { dryRun, rebuild, signal } = this.settings;
-    const location = this.settings.target;
-    // The target loads first, so the snapshot can only be the same or newer.
-    const early = location === undefined ? undefined : deltaStore(location);
-    const before = early && (await this.#openTarget(early));
-    const table = await this.#open();
-    const target = early ?? deltaStore(await defaultTarget(this.source, table));
-    const delta = early ? before : await this.#openTarget(target);
-    const state = delta && readMirrorState(delta, target);
+    const { table, target, delta, state } = await this.#load();
     if (delta && state && !rebuild) {
       assertSameSource(table, state, target);
       await assertOnlyRewritten(delta, state, target);
       if (isUpToDate(table, delta, state)) {
-        return result('up-to-date', table, delta.version);
+        const warnings = dryRun ? [] : await maintainLog(target, delta.version, this.settings, delta);
+        return { ...result('up-to-date', table, delta.version), warnings };
       }
     }
     const plan = await this.#plan(table, target, delta, state);
@@ -116,6 +112,29 @@ class IcebergToDeltaSync {
     const version = await this.#commit(table, target, delta, state, plan);
     plan.warnings.push(...(await maintainLog(target, version, this.settings)));
     return result(status, table, version, plan);
+  }
+
+  async #load() {
+    const location = this.settings.target;
+    if (location !== undefined) {
+      const target = deltaStore(location);
+      const delta = await this.#openTarget(target);
+      return { table: await this.#open(), target, delta, state: delta && readMirrorState(delta, target) };
+    }
+    // Discover the target without trusting a copied table's declared location.
+    // A concurrent sync can publish a newer snapshot during discovery.
+    const initial = await this.#open();
+    const target = deltaStore(await defaultTarget(this.source, initial));
+    const delta = await this.#openTarget(target);
+    const state = delta && readMirrorState(delta, target);
+    if (!delta || (state && !this.settings.rebuild && isUpToDate(initial, delta, state))) {
+      return { table: initial, target, delta, state };
+    }
+    const table = await this.#open();
+    if (table.location() !== initial.location()) {
+      throw new XTableError('COMMIT_CONFLICT', `${this.source.name} moved during the sync`);
+    }
+    return { table, target, delta, state };
   }
 
   async #openTarget(target: DeltaStore): Promise<DeltaTable | undefined> {
@@ -168,12 +187,21 @@ class IcebergToDeltaSync {
     const live = new Set(files.map(({ path }) => path));
     const external = files.filter(({ path }) => hasScheme(path)).length;
     const schema = deltaSchema(table.schema.fields, layout);
+    const added = files.filter(({ active }) => !active);
+    const changed = files.filter((file) => file.active && (rebuild || !hasCurrentDeletes(file)));
+    const deleted = await readDeletedRows(
+      table,
+      [...added, ...changed].filter(({ deletes }) => deletes !== undefined).map(({ task }) => task),
+      { ...this.settings, io: this.source.io },
+    );
+    this.settings.signal?.throwIfAborted();
     return {
       schemaChanged: delta !== undefined && delta.metadata.schemaString !== JSON.stringify(schema),
       schema,
       layout,
-      added: files.filter(({ active }) => !active),
-      changed: files.filter((file) => file.active && (rebuild || !hasCurrentDeletes(file))),
+      added,
+      changed,
+      deleted,
       unchanged: files.filter((file) => file.active && !rebuild && hasCurrentDeletes(file)),
       removed: delta?.files().filter(({ path }) => !live.has(path)) ?? [],
       warnings:
@@ -190,23 +218,27 @@ class IcebergToDeltaSync {
     state: MirrorState | undefined,
     plan: SyncPlan,
   ): Promise<bigint> {
-    const files = [...plan.added, ...plan.changed];
-    const deleted = await readDeletedRows(
-      table,
-      files.filter(({ deletes }) => deletes !== undefined).map(({ task }) => task),
-      { ...this.settings, io: this.source.io },
-    );
-    const { key, vectors } = await writeVectors(target, deleted);
+    const { key, vectors } = await writeVectors(target, plan.deleted);
     const version = delta ? delta.version + 1n : 0n;
-    const dataChange = !onlyRewritten(table, state?.snapshotId);
-    const actions = commitActions({ table, delta, version, plan, vectors, dataChange });
+    let bytes: Buffer | undefined;
     try {
-      await target.create(
-        commitKey(version),
-        Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join('')),
-      );
+      this.settings.signal?.throwIfAborted();
+      const dataChange = !onlyRewritten(table, state?.snapshotId);
+      const actions = commitActions({ table, delta, version, plan, vectors, dataChange });
+      bytes = Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join(''));
+      await target.create(commitKey(version), bytes);
     } catch (error) {
-      if (key !== undefined && error instanceof XTableError) {
+      let unused = bytes === undefined;
+      if (bytes && getXTableErrorCode(error) === 'COMMIT_CONFLICT') {
+        // A storage retry can collide with our own successful write.
+        const winner = await target.storage.read(commitKey(version)).catch(() => undefined);
+        if (winner && bytes.equals(winner)) {
+          return version;
+        }
+        unused = winner !== undefined;
+      }
+      // Keep the vector whenever the outcome is still unknown.
+      if (key !== undefined && unused) {
         await target.storage.remove?.(key).catch(() => {});
       }
       throw error;

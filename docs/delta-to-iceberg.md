@@ -11,8 +11,8 @@ const result = await syncDeltaToIceberg('/lake/orders', { formatVersion: 3 });
 | `target` | A local folder or a [table in a catalog](catalogs-and-storage.md). Defaults to `_iceberg` inside a local Delta table, which VACUUM leaves alone |
 | `formatVersion` | `2` or `3`. Defaults to 3 for tables with deletion vectors or variant columns, and to 2 for the others |
 | `historyRetentionMs` | How long earlier snapshots stay readable. Defaults to `delta.deletedFileRetentionDuration`, which is one week unless the table sets it |
-| `dryRun` | Plans the sync, checks every new file and writes nothing |
-| `rebuild` | Makes the Iceberg table again from the current Delta version. The table is back when the sync finishes |
+| `dryRun` | Checks the planned changes and reports the current target in a read-only preview |
+| `rebuild` | Prepares a complete mirror of the current Delta version, then publishes it in one commit |
 | `concurrency` | Files to read at the same time. Defaults to 16 |
 | `signal` | Stops the sync |
 
@@ -25,7 +25,8 @@ the numbers of changed files, and `warnings`.
 Format version 3 stores deleted rows as Iceberg deletion vectors and version 2
 stores them as position delete files. Choose version 2 for engines that read
 Iceberg v2. A later sync with `formatVersion: 3` upgrades the table in place,
-and `rebuild` with `formatVersion: 2` goes back.
+and a local rebuild with `formatVersion: 2` creates a v2 mirror.
+For a catalog table, choose a fresh target to move from v3 to v2.
 
 When a Delta RESTORE brings deleted rows back in version 3, the sync adds the
 data file again. It uses two snapshots for this, and the first one has the
@@ -64,3 +65,14 @@ tables share, and the sync itself removes old Iceberg metadata after
 
 After you move or copy the folder of a table, sync once with `rebuild`, because
 Iceberg metadata holds absolute locations.
+
+## Rebuild a local mirror
+
+A rebuild writes the next numbered metadata file in the same directory.
+Readers can keep using the previous metadata while the replacement is prepared.
+The replacement starts a fresh snapshot history. The old metadata files stay
+in place, and the source still controls how long the Parquet files remain
+available.
+
+Use `{ rebuild: true, dryRun: true }` to inspect the proposed file counts.
+The preview includes the current mirror's metadata location and snapshot ID.

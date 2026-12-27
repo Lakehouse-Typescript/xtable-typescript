@@ -1,4 +1,5 @@
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { XTableError } from './errors.js';
 
@@ -41,6 +42,18 @@ export function localDirectory(location: string | URL): string {
   }
   checkLocalPath(text);
   return resolve(fileURLToPath(text));
+}
+
+// Resolve existing ancestors, including symlinks, before creating a new mirror.
+export async function resolvedDirectory(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT') || dirname(path) === path) {
+      throw error;
+    }
+    return join(await resolvedDirectory(dirname(path)), basename(path));
+  }
 }
 
 export function hasScheme(path: string): boolean {

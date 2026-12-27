@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { FileStorage, openTable } from 'delta-typescript';
 import { identity, partitionBy, truncate } from 'iceberg-typescript/metadata';
 import { LocalTable } from 'iceberg-typescript/table';
-import { syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
+import { DeltaStore } from '../dist/delta-store.js';
+import { syncDeltaToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
 import {
   assertSameRows,
   filesBelow,
@@ -188,6 +189,38 @@ test('writes a checkpoint after ten versions', async (context) => {
   await assertSameRows(folder, folder, 20);
 });
 
+test('a retry completes an interrupted checkpoint without another Delta commit', async (context) => {
+  const folder = await temporaryFolder(context);
+  let table = await newIceberg(folder);
+  const storage = new FileStorage(folder);
+  const target = { storage, location: folder };
+  const create = storage.create.bind(storage);
+  const failure = context.mock.method(storage, 'create', async (key, bytes) => {
+    if (key.endsWith('.checkpoint.parquet')) {
+      throw new Error('checkpoint interrupted');
+    }
+    return create(key, bytes);
+  });
+  for (let i = 0; i <= 10; i++) {
+    table = await table.append(numbers(i, i + 1));
+    const result = await syncIcebergToDelta(folder, { target });
+    if (i === 10) {
+      assert.match(result.warnings.join(), /checkpoint interrupted/);
+    }
+  }
+  failure.mock.restore();
+  const checkpoints = () => filesBelow(folder, /checkpoint\.parquet$/);
+  await syncIcebergToDelta(folder, { dryRun: true });
+  assert.deepEqual(await checkpoints(), []);
+  const retry = await syncIcebergToDelta(folder);
+  assert.deepEqual([retry.status, retry.version, retry.warnings], ['up-to-date', 10n, []]);
+  assert.equal((await checkpoints()).length, 1);
+  const writes = context.mock.method(storage, 'create');
+  await syncIcebergToDelta(folder, { target });
+  assert.equal(writes.mock.callCount(), 0);
+  await assertSameRows(folder, folder, 11);
+});
+
 test('stops when somebody else wrote to the Delta table', async (context) => {
   const folder = await temporaryFolder(context);
   await (await newIceberg(folder)).append(numbers(0, 3));
@@ -280,6 +313,112 @@ test('serializes syncs that run at the same time', async (context) => {
   assert.equal(results.filter(({ status }) => status !== 'up-to-date').length, 1);
   assert.equal((await openTable(folder)).version, 0n);
   await assertSameRows(folder, folder, 10);
+});
+
+test('a default-target sync cannot roll back a newer concurrent sync', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(0, 3));
+  await syncIcebergToDelta(folder);
+  const open = DeltaStore.prototype.openIfPresent;
+  const pause = context.mock.method(DeltaStore.prototype, 'openIfPresent', async function () {
+    pause.mock.restore();
+    await table.append(numbers(3, 6));
+    const winner = await syncIcebergToDelta(folder, { target: folder });
+    assert.equal(winner.version, 1n);
+    return open.call(this);
+  });
+  const result = await syncIcebergToDelta(folder);
+  assert.deepEqual([result.status, result.version], ['up-to-date', 1n]);
+  await assertSameRows(folder, folder, 6);
+});
+
+test('a dry run validates deletion vectors before predicting a successful sync', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(0, 3));
+  const deleted = await table.deleteWhere({ column: 'id', op: 'eq', value: 1n });
+  const [
+    {
+      deletes: [{ file }],
+    },
+  ] = await deleted.planFiles();
+  const path = new URL(file.path);
+  const bytes = await readFile(path);
+  bytes[Number(file.contentOffset) + 4] ^= 1;
+  await writeFile(path, bytes);
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncIcebergToDelta(folder, { dryRun }), rejectsWith('CORRUPT_DATA', /checksum/));
+  }
+  assert.deepEqual(await filesBelow(folder, /_delta_log|_xtable/), []);
+});
+
+test('aborting while staging a deletion vector leaves the log and old rows intact', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(0, 3));
+  await syncIcebergToDelta(folder);
+  await table.deleteWhere({ column: 'id', op: 'eq', value: 1n });
+  const storage = new FileStorage(folder);
+  const create = storage.create.bind(storage);
+  const controller = new AbortController();
+  context.mock.method(storage, 'create', async (key, bytes) => {
+    const stored = await create(key, bytes);
+    if (key.startsWith('_xtable/')) {
+      controller.abort(new Error('interrupted before commit'));
+    }
+    return stored;
+  });
+  const target = { storage, location: folder };
+  await assert.rejects(
+    syncIcebergToDelta(folder, { target, signal: controller.signal }),
+    /interrupted before commit/,
+  );
+  const before = await openTable(folder);
+  assert.equal(before.version, 0n);
+  assert.equal((await Array.fromAsync(before.scan())).length, 3);
+  assert.deepEqual(await filesBelow(folder, /\.bin$/), []);
+  assert.equal((await syncIcebergToDelta(folder)).version, 1n);
+  await assertSameRows(folder, folder, 2);
+});
+
+test('a lost commit response retains the published deletion vector and retries once', async (context) => {
+  const folder = await temporaryFolder(context);
+  let table = await (await newIceberg(folder)).append(numbers(0, 5));
+  await syncIcebergToDelta(folder);
+  table = await table.updateSchema((schema) => schema.addColumn('quantity', 'int'));
+  table = await table.append([{ ...numbers(5, 6)[0], quantity: 42 }]);
+  await table.deleteWhere({ column: 'id', op: 'eq', value: 1n });
+  const storage = new FileStorage(folder);
+  const create = storage.create.bind(storage);
+  context.mock.method(storage, 'create', async (key, bytes) => {
+    const stored = await create(key, bytes);
+    if (key.endsWith('.json')) {
+      throw new XTableError('UNREADABLE_FILE', 'lost commit response');
+    }
+    return stored;
+  });
+  const target = { storage, location: folder };
+  await assert.rejects(syncIcebergToDelta(folder, { target }), /lost commit response/);
+  const retry = await syncIcebergToDelta(folder);
+  assert.deepEqual([retry.status, retry.version], ['up-to-date', 1n]);
+  assert.equal((await filesBelow(folder, /\.bin$/)).length, 1);
+  await assertSameRows(folder, folder, 5);
+});
+
+test('a storage retry that sees its own log commit keeps the referenced vector', async (context) => {
+  const folder = await temporaryFolder(context);
+  const source = await (await newIceberg(folder)).append(numbers(0, 5));
+  await syncIcebergToDelta(folder);
+  await source.deleteWhere({ column: 'id', op: 'eq', value: 1n });
+  const storage = new FileStorage(folder);
+  const create = storage.create.bind(storage);
+  context.mock.method(storage, 'create', async (key, bytes) => {
+    const stored = await create(key, bytes);
+    // The first response was lost. A retry sees that the key already exists.
+    return key.endsWith('.json') ? create(key, bytes) : stored;
+  });
+  const retry = await syncIcebergToDelta(folder, { target: { storage, location: folder } });
+  assert.equal(retry.version, 1n);
+  assert.equal((await filesBelow(folder, /\.bin$/)).length, 1);
+  await assertSameRows(folder, folder, 4);
 });
 
 test('a directory copy cannot silently sync to the original location', async (context) => {

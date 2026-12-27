@@ -1,12 +1,12 @@
 import { realpath } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { sameFields } from './delta-to-iceberg/schema.js';
 import { XTableError } from './errors.js';
 import { openHudi, hudiFields, hudiFiles } from './hudi-files.js';
 import { icebergPreviewState, type IcebergPreviewState } from './iceberg-preview.js';
-import { icebergFolder, icebergStore } from './iceberg-store.js';
-import { localDirectory, localLocation, pathWithin } from './locations.js';
+import { icebergFolder, icebergStore, type ChangeWork } from './iceberg-store.js';
+import { localDirectory, localLocation, localPaths, pathWithin, resolvedDirectory } from './locations.js';
 import { nameMappingProperty } from './name-mapping.js';
 import { sourceFormatProperty } from './origin.js';
 import { checkSyncOptions, retryConflicts } from './options.js';
@@ -32,7 +32,7 @@ const sourceId = 'xtable.source.id';
 const version = 'xtable.source.version';
 const snapshot = 'xtable.target.snapshot-id';
 
-function snapshotId(table: IcebergTable) {
+function snapshotId(table: IcebergTable<string | undefined>) {
   return String(table.currentSnapshot()?.['snapshot-id'] ?? '');
 }
 
@@ -54,15 +54,16 @@ function assertMirror(table: IcebergTable, source: string, instant: string) {
   }
 }
 
-// Resolve existing ancestors, including symlinks, before creating a new mirror.
-async function destination(path: string): Promise<string> {
-  try {
-    return await realpath(path);
-  } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT') || dirname(path) === path) {
-      throw error;
-    }
-    return join(await destination(dirname(path)), basename(path));
+async function checkMirrorLocation(mirror: IcebergTable, target: string, resolved: string) {
+  if (mirror.location() === localLocation(target)) {
+    return;
+  }
+  const [declared] = localPaths(mirror.location());
+  if (!declared || (await resolvedDirectory(declared)) !== resolved) {
+    throw new XTableError(
+      'TARGET_MISMATCH',
+      `The mirror at ${target} points to ${mirror.location()}. Choose a fresh target directory.`,
+    );
   }
 }
 
@@ -92,7 +93,7 @@ export async function syncHudiToIceberg(
     const directory = await realpath(root);
     const id = localLocation(directory);
     const instant = table.instant ?? '';
-    const resolved = await destination(target);
+    const resolved = await resolvedDirectory(target);
     const inside = pathWithin(directory, resolved);
     if (pathWithin(resolved, directory) !== undefined || (inside !== undefined && inside !== icebergFolder)) {
       throw new XTableError(
@@ -104,6 +105,7 @@ export async function syncHudiToIceberg(
     const fields = hudiFields(table);
     if (mirror) {
       assertMirror(mirror, id, instant);
+      await checkMirrorLocation(mirror, target, resolved);
       if (!sameFields(mirror.schema.fields, fields)) {
         throw new XTableError(
           'UNSUPPORTED_FEATURE',
@@ -137,42 +139,42 @@ export async function syncHudiToIceberg(
     }
     if (!dryRun && status !== 'up-to-date') {
       signal?.throwIfAborted();
-      mirror ??= await store.create(
-        {
-          schema: { type: 'struct', 'schema-id': 0, fields },
-          partitionSpec: { 'spec-id': 0, fields: [] },
-          formatVersion: 2,
-          properties: {
-            [sourceFormatProperty]: 'HUDI',
-            [sourceId]: id,
-            [nameMappingProperty]: mapping,
-            'gc.enabled': 'false',
-          },
-        },
-        signal,
-      );
-      mirror = await store.change(
-        mirror,
-        async (change) => {
-          if (added.length || removed.length) {
-            await change.rowDelta(
-              { addDataFiles: added, removeDataFiles: removed },
-              {
-                expectedSnapshotId: change.table.currentSnapshot()?.['snapshot-id'] ?? null,
-                retries: 0,
-                trustFileMetadata: true,
-                snapshotSummary: { [sourceFormatProperty]: 'HUDI', [version]: instant },
+      const work: ChangeWork = async (change) => {
+        if (added.length || removed.length) {
+          await change.rowDelta(
+            { addDataFiles: added, removeDataFiles: removed },
+            {
+              expectedSnapshotId: change.table.currentSnapshot()?.['snapshot-id'] ?? null,
+              retries: 0,
+              trustFileMetadata: true,
+              snapshotSummary: { [sourceFormatProperty]: 'HUDI', [version]: instant },
+            },
+          );
+        }
+        await change.updateProperties({
+          [version]: instant,
+          [snapshot]: snapshotId(change.table),
+          [nameMappingProperty]: mapping,
+        });
+      };
+      mirror = mirror
+        ? await store.change(mirror, work, signal)
+        : await store.publish(
+            {
+              schema: { type: 'struct', 'schema-id': 0, fields },
+              partitionSpec: { 'spec-id': 0, fields: [] },
+              formatVersion: 2,
+              properties: {
+                [sourceFormatProperty]: 'HUDI',
+                [sourceId]: id,
+                [nameMappingProperty]: mapping,
+                'gc.enabled': 'false',
               },
-            );
-          }
-          await change.updateProperties({
-            [version]: instant,
-            [snapshot]: snapshotId(change.table),
-            [nameMappingProperty]: mapping,
-          });
-        },
-        signal,
-      );
+            },
+            undefined,
+            work,
+            signal,
+          );
     }
     return {
       status,

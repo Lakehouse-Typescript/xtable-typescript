@@ -1,16 +1,21 @@
-import { randomUUID } from 'node:crypto';
-import { link, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { getIcebergErrorCode } from 'iceberg-typescript';
-import { createMetadata, stringifyIcebergJson } from 'iceberg-typescript/metadata';
+import type { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import type { PartitionSpec, SchemaInput } from 'iceberg-typescript/metadata';
-import type { Catalog, RegisterableCatalog, RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
+import type {
+  Catalog,
+  RegisterableCatalog,
+  RestCatalog,
+  RestTransaction,
+  TableIdentifier,
+} from 'iceberg-typescript/rest';
 import { localFileIO } from 'iceberg-typescript/storage';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import { IcebergTable, LocalTable } from 'iceberg-typescript/table';
-import type { FileDelta, RowDeltaOptions } from 'iceberg-typescript/table';
+import type { FileDelta, LocalTransaction, RowDeltaOptions } from 'iceberg-typescript/table';
+import { sameFields } from './delta-to-iceberg/schema.js';
 import { XTableError } from './errors.js';
-import { joinLocation, localDirectory, localLocation } from './locations.js';
+import { publishLocal } from './local-publication.js';
+import { decodeDeltaPath, joinLocation, localDirectory, localLocation } from './locations.js';
 import type { IcebergLocation } from './types.js';
 
 /**
@@ -19,12 +24,12 @@ import type { IcebergLocation } from './types.js';
  */
 export const icebergFolder = '_iceberg';
 
-type RestStoreCatalog = Pick<
-  RestCatalog,
-  'loadTable' | 'createTable' | 'registerTable' | 'dropTable' | 'transaction' | 'expireSnapshots'
->;
-type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable' | 'createTable' | 'dropTable'> &
-  RegisterableCatalog<LocalTable>;
+type RestStoreCatalog = Pick<RestCatalog, 'loadTable' | 'registerTable' | 'transaction' | 'expireSnapshots'> &
+  Partial<Pick<RestCatalog, 'createTable' | 'dropTable' | 'createTransaction' | 'replaceTransaction'>>;
+type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable'> &
+  Partial<Pick<Catalog<LocalTable>, 'createTable' | 'dropTable'>> &
+  RegisterableCatalog<LocalTable> &
+  Partial<Pick<SQLiteCatalog, 'createTransaction' | 'replaceTransaction'>>;
 
 /** `RestCatalog`, `SQLiteCatalog` or `PostgreSQLCatalog` from `iceberg-typescript`. */
 export type IcebergCatalog = RestStoreCatalog | SqlStoreCatalog;
@@ -39,7 +44,7 @@ export interface TableDefinition {
 
 /** Changes that one commit publishes together. */
 export interface TableChange {
-  readonly table: IcebergTable;
+  readonly table: IcebergTable<string | undefined>;
   upgrade(formatVersion: 3): Promise<unknown>;
   updateSchema(schema: SchemaInput): Promise<unknown>;
   /** Partitions new files by the identity of these source columns. */
@@ -53,13 +58,6 @@ export interface Placement {
   readonly properties: Readonly<Record<string, string>>;
 }
 
-/** A definition for the location of the source, which a catalog may refuse because it holds files. */
-type SharedDefinition = TableDefinition & { readonly location: string };
-
-function isShared(definition: TableDefinition): definition is SharedDefinition {
-  return definition.location !== undefined && definition.properties[metadataPath] !== undefined;
-}
-
 const metadataPath = 'write.metadata.path';
 const dataPath = 'write.data.path';
 
@@ -69,7 +67,7 @@ export function metadataFolder(table: IcebergTable): string {
 }
 
 /** Folder of the data and delete files that a writer adds to the table. */
-export function dataFolder(table: IcebergTable): string {
+export function dataFolder(table: TableChange['table']): string {
   return table.properties()[dataPath] ?? joinLocation(table.location(), 'data');
 }
 
@@ -93,15 +91,16 @@ export interface IcebergStore {
   /** Name of the table for messages. */
   readonly name: string;
   readonly io: WritableFileIO;
+  readonly catalog?: IcebergCatalog;
   /** Location that the table must have, when it is a directory. */
   readonly location: string | undefined;
   /** Location and folders for a new table that shows the files of `source`. */
   placement(source: string): Placement;
   load(signal?: AbortSignal): Promise<IcebergTable | undefined>;
-  create(definition: TableDefinition, signal?: AbortSignal): Promise<IcebergTable>;
-  /** When supported, publish the initial metadata and files in one step. */
-  createWithChange?(
+  /** Publish a complete new mirror, replacing only the version we inspected. */
+  publish(
     definition: TableDefinition,
+    previous: IcebergTable | undefined,
     work: ChangeWork,
     signal?: AbortSignal,
   ): Promise<IcebergTable>;
@@ -109,8 +108,6 @@ export interface IcebergStore {
   change(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable>;
   /** Forgets snapshots older than the time in milliseconds, but never the current one. */
   expire(table: IcebergTable, olderThan: number, signal?: AbortSignal): Promise<IcebergTable>;
-  /** Removes the table and its metadata. Data files stay. */
-  drop(signal?: AbortSignal): Promise<void>;
 }
 
 export function icebergStore(target: IcebergLocation): IcebergStore {
@@ -146,51 +143,32 @@ class DirectoryStore implements IcebergStore {
     return unlessMissing(LocalTable.open(this.directory));
   }
 
-  create({ schema, ...options }: TableDefinition, signal?: AbortSignal): Promise<LocalTable> {
-    return creating(LocalTable.create(this.directory, schema, { ...options, ...withSignal(signal) }));
-  }
-
-  async createWithChange(
+  publish(
     { schema, ...options }: TableDefinition,
+    previous: IcebergTable | undefined,
     work: ChangeWork,
     signal?: AbortSignal,
-  ): Promise<LocalTable> {
-    signal?.throwIfAborted();
-    const metadata = join(this.directory, 'metadata');
-    await mkdir(metadata, { recursive: true });
-    const stage = await mkdtemp(join(metadata, '.xtable-'));
-    try {
-      // Keep the empty table private. Set the final location before writing any
-      // manifests or delete files so they remain valid when the draft goes away.
-      const draft = await LocalTable.create(stage, schema, { ...options, ...withSignal(signal) });
-      const complete = await changeLocal(draft, work, signal, this.directory);
-      const first = join(stage, 'first.json');
-      const file = await open(first, 'wx');
-      try {
-        await file.writeFile(stringifyIcebergJson({ ...complete.metadata, 'metadata-log': [] }));
-        await file.sync();
-      } finally {
-        await file.close();
-      }
-      signal?.throwIfAborted();
-      // A hard link publishes a complete file and cannot replace another
-      // creator's version. The version hint is optional and may already be newer.
-      try {
-        await link(first, join(metadata, 'v1.metadata.json'));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-          throw changedMeanwhile(this.name, error);
-        }
-        throw error;
-      }
-      const hint = join(stage, 'hint');
-      await writeFile(hint, '1')
-        .then(() => link(hint, join(metadata, 'version-hint.text')))
-        .catch(() => {});
-      return await LocalTable.open(this.directory);
-    } finally {
-      await rm(stage, { recursive: true, force: true }).catch(() => {});
+  ): Promise<IcebergTable> {
+    if (previous && !(previous instanceof LocalTable)) {
+      throw new TypeError('Expected a table from this store');
     }
+    return publishLocal(
+      this.directory,
+      previous,
+      async (stage) => {
+        const draft = await LocalTable.create(stage, schema, { ...options, ...withSignal(signal) });
+        const complete = await changeLocal(draft, work, signal, this.directory);
+        const current = await this.load();
+        if (
+          current?.metadataVersion !== previous?.metadataVersion ||
+          (current && previous && versionKey(current) !== versionKey(previous))
+        ) {
+          throw changedMeanwhile(this.name);
+        }
+        return complete;
+      },
+      signal,
+    );
   }
 
   change(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable> {
@@ -199,10 +177,6 @@ class DirectoryStore implements IcebergStore {
 
   expire(table: IcebergTable, olderThan: number, signal?: AbortSignal): Promise<IcebergTable> {
     return expireLocal(table, olderThan, signal);
-  }
-
-  async drop(): Promise<void> {
-    await rm(join(this.directory, 'metadata'), { recursive: true, force: true });
   }
 }
 
@@ -223,12 +197,33 @@ class SqlStore implements IcebergStore {
     return unlessMissing(this.catalog.loadTable(this.identifier, withSignal(signal)));
   }
 
-  create(definition: TableDefinition, signal?: AbortSignal): Promise<LocalTable> {
-    if (isShared(definition)) {
-      return registering(this.catalog, this.identifier, this.io, definition, signal);
+  async publish(
+    definition: TableDefinition,
+    previous: IcebergTable | undefined,
+    work: ChangeWork,
+    signal?: AbortSignal,
+  ): Promise<LocalTable> {
+    if (!previous && (definition.properties[metadataPath] !== undefined || !this.catalog.createTransaction)) {
+      return registering(this.catalog, this.identifier, this.io, definition, work, signal);
     }
     const { schema, ...options } = definition;
-    return creating(this.catalog.createTable(this.identifier, schema, { ...options, ...withSignal(signal) }));
+    const commit = previous ? this.catalog.replaceTransaction : this.catalog.createTransaction;
+    if (!commit) {
+      throw needsTransaction(this.name);
+    }
+    return creating(
+      commit.call(
+        this.catalog,
+        this.identifier,
+        schema,
+        (transaction) => {
+          checkDraft(transaction.table, previous, definition, this.name);
+          return work(localChange(transaction));
+        },
+        options,
+        withSignal(signal),
+      ),
+    );
   }
 
   change(table: IcebergTable, work: ChangeWork, signal?: AbortSignal): Promise<IcebergTable> {
@@ -237,10 +232,6 @@ class SqlStore implements IcebergStore {
 
   expire(table: IcebergTable, olderThan: number, signal?: AbortSignal): Promise<IcebergTable> {
     return expireLocal(table, olderThan, signal);
-  }
-
-  async drop(signal?: AbortSignal): Promise<void> {
-    await this.catalog.dropTable(this.identifier, { purge: false, ...withSignal(signal) });
   }
 }
 
@@ -262,19 +253,47 @@ class RestStore implements IcebergStore {
     return table && this.#open(table.metadataLocation);
   }
 
-  async create(definition: TableDefinition, signal?: AbortSignal): Promise<IcebergTable> {
-    const { schema, ...options } = definition;
-    try {
-      const table = await creating(
-        this.catalog.createTable(this.identifier, schema, { ...options, ...withSignal(signal) }),
+  async publish(
+    definition: TableDefinition,
+    previous: IcebergTable | undefined,
+    work: ChangeWork,
+    signal?: AbortSignal,
+  ): Promise<IcebergTable> {
+    const run = (transaction: RestTransaction<string | undefined>) => {
+      checkDraft(transaction.table, previous, definition, this.name);
+      return work(restChange(transaction));
+    };
+    if (previous) {
+      if (!this.catalog.replaceTransaction) {
+        throw needsTransaction(this.name);
+      }
+      const result = await creating(
+        this.catalog.replaceTransaction(this.identifier, definition, run, withSignal(signal)),
       );
-      return await this.#open(table.metadataLocation);
-    } catch (error) {
-      if (!isShared(definition) || getIcebergErrorCode(error) !== 'INVALID_ARGUMENT') {
-        throw error;
+      return this.#open(result.metadataLocation);
+    }
+    if (this.catalog.createTransaction) {
+      let started = false;
+      try {
+        const result = await creating(
+          this.catalog.createTransaction(
+            this.identifier,
+            definition,
+            (transaction) => {
+              started = true;
+              return run(transaction);
+            },
+            withSignal(signal),
+          ),
+        );
+        return await this.#open(result.metadataLocation);
+      } catch (error) {
+        if (started || getIcebergErrorCode(error) !== 'INVALID_ARGUMENT') {
+          throw error;
+        }
       }
     }
-    const table = await registering(this.catalog, this.identifier, this.io, definition, signal);
+    const table = await registering(this.catalog, this.identifier, this.io, definition, work, signal);
     return this.#open(table.metadataLocation);
   }
 
@@ -287,16 +306,7 @@ class RestStore implements IcebergStore {
           if (versionKey(transaction.table) !== versionKey(table)) {
             throw changedMeanwhile(this.name);
           }
-          return work({
-            get table() {
-              return transaction.table;
-            },
-            upgrade: async (formatVersion) => transaction.upgrade(formatVersion),
-            updateSchema: async (schema) => transaction.updateSchema(schema),
-            partitionBy: async (columns) => transaction.updatePartitionSpec(identityFields(columns)),
-            updateProperties: async (updates) => transaction.updateProperties(updates),
-            rowDelta: (files, options) => transaction.rowDelta(files, options),
-          });
+          return work(restChange(transaction));
         },
         { retries: 0, ...withSignal(signal) },
       ),
@@ -312,10 +322,6 @@ class RestStore implements IcebergStore {
       ...withSignal(signal),
     });
     return this.#open(response.metadataLocation);
-  }
-
-  async drop(signal?: AbortSignal): Promise<void> {
-    await this.catalog.dropTable(this.identifier, { purge: false, ...withSignal(signal) });
   }
 
   #open(metadataLocation: string | undefined): Promise<IcebergTable> {
@@ -345,18 +351,61 @@ function changeLocal(
     if (location !== undefined) {
       await transaction.table.updateLocation(location);
     }
-    await work({
-      get table() {
-        return transaction.table;
-      },
-      upgrade: (formatVersion) => transaction.table.upgrade(formatVersion),
-      updateSchema: (schema) => transaction.table.updateSchema(schema),
-      partitionBy: (columns) => transaction.table.updatePartitionSpec(identityFields(columns)),
-      updateProperties: (updates) => transaction.table.updateProperties(updates),
-      rowDelta: (files, options) => transaction.table.rowDelta(files, options),
-    });
+    await work(localChange(transaction));
   }, withSignal(signal));
   return conflicting(publish, table.location());
+}
+
+function localChange(transaction: LocalTransaction): TableChange {
+  return {
+    get table() {
+      return transaction.table;
+    },
+    upgrade: (formatVersion) => transaction.table.upgrade(formatVersion),
+    updateSchema: (schema) => transaction.table.updateSchema(schema),
+    partitionBy: (columns) => transaction.table.updatePartitionSpec(identityFields(columns)),
+    updateProperties: (updates) => transaction.table.updateProperties(updates),
+    rowDelta: (files, options) => transaction.table.rowDelta(files, options),
+  };
+}
+
+function restChange(transaction: RestTransaction<string | undefined>): TableChange {
+  return {
+    get table() {
+      return transaction.table;
+    },
+    upgrade: async (formatVersion) => transaction.upgrade(formatVersion),
+    updateSchema: async (schema) => transaction.updateSchema(schema),
+    partitionBy: async (columns) => transaction.updatePartitionSpec(identityFields(columns)),
+    updateProperties: async (updates) => transaction.updateProperties(updates),
+    rowDelta: (files, options) => transaction.rowDelta(files, options),
+  };
+}
+
+export function needsTransaction(name: string): XTableError {
+  return new XTableError(
+    'UNSUPPORTED_FEATURE',
+    `Publishing ${name} requires a catalog transaction. Choose a new --target.`,
+  );
+}
+
+function checkDraft(
+  draft: TableChange['table'],
+  previous: IcebergTable | undefined,
+  definition: TableDefinition,
+  name: string,
+) {
+  if (previous && draft.metadataLocation !== previous.metadataLocation) {
+    throw changedMeanwhile(name);
+  }
+  // Replacement transactions can reassign field IDs to preserve history.
+  // The IDs must agree with the plan and the Parquet files we just checked.
+  if (!sameFields(draft.schema.fields, definition.schema.fields)) {
+    throw new XTableError(
+      'UNSUPPORTED_FEATURE',
+      `The catalog assigned different field IDs to ${name}. Choose a new --target.`,
+    );
+  }
 }
 
 function expireLocal(table: IcebergTable, olderThan: number, signal?: AbortSignal): Promise<IcebergTable> {
@@ -393,28 +442,52 @@ async function unlessMissing<Table>(table: Promise<Table>): Promise<Table | unde
   }
 }
 
-/** Writes the first metadata file of a table and makes the catalog point to it. */
+/** A catalog may require registration when Delta already occupies the table location. */
 async function registering<Table>(
   catalog: {
     registerTable(id: TableIdentifier, location: string, options?: { signal?: AbortSignal }): Promise<Table>;
   },
   identifier: TableIdentifier,
   io: WritableFileIO,
-  { schema, location, ...options }: SharedDefinition,
+  { schema, location, ...options }: TableDefinition,
+  work: ChangeWork,
   signal?: AbortSignal,
 ): Promise<Table> {
-  const metadata = createMetadata(location, schema, options);
-  const folder = options.properties[metadataPath] ?? joinLocation(location, 'metadata');
-  const path = joinLocation(folder, `00000-${randomUUID()}.metadata.json`);
-  await io.write(path, Buffer.from(stringifyIcebergJson(metadata)), signal);
-  try {
-    return await creating(catalog.registerTable(identifier, path, withSignal(signal)));
-  } catch (error) {
-    if (getIcebergErrorCode(error) === 'INVALID_ARGUMENT' || error instanceof XTableError) {
-      await io.delete(path).catch(() => {});
-    }
-    throw error;
+  // Use a private catalog pointer so the public name only ever points to a
+  // complete snapshot. All files are written directly through the target IO.
+  if (!location) {
+    throw needsTransaction(identifierName(identifier));
   }
+  const { SQLiteCatalog } = await import('iceberg-typescript/catalog-sql');
+  const root = location.replace(/\/+$/, '');
+  const last = root.lastIndexOf('/');
+  const warehouse = root.slice(0, last);
+  const component = root.slice(last + 1);
+  const shared = options.properties[metadataPath] !== undefined;
+  const name = location.startsWith('file:') ? component : decodeDeltaPath(component);
+  const stage = await SQLiteCatalog.open(':memory:', { name: 'xtable', warehouse, fileIO: io });
+  let path: string;
+  try {
+    const complete = await stage.createTransaction(
+      { namespace: [], name },
+      schema,
+      (transaction) => {
+        if (shared && transaction.table.location() !== location) {
+          throw new XTableError('INVALID_ARGUMENT', `Choose an explicit catalog location for ${location}`);
+        }
+        return work(localChange(transaction));
+      },
+      shared ? options : { ...options, location },
+      withSignal(signal),
+    );
+    path = complete.metadataLocation;
+  } finally {
+    await stage.close();
+  }
+  signal?.throwIfAborted();
+  // A retried request can report a conflict with its own accepted registration.
+  // Leave the files in place and let the next attempt inspect the catalog.
+  return creating(catalog.registerTable(identifier, path, withSignal(signal)));
 }
 
 async function creating<Table>(table: Promise<Table>): Promise<Table> {

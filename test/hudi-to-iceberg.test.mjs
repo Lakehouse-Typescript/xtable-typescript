@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { readdir, stat } from 'node:fs/promises';
+import { cp, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createTable, s } from 'hudi-typescript';
+import { getIcebergErrorCode } from 'iceberg-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { syncHudiToIceberg, syncIcebergToDelta } from '../dist/index.js';
 import { newIceberg, runCli, temporaryFolder } from './support/tables.mjs';
@@ -70,6 +71,31 @@ test('Hudi snapshot keeps Parquet files, projects user columns and retries witho
   assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
 });
 
+test('Hudi publishes the first snapshot and sync markers together, including after interruption', async (t) => {
+  const { path, table, target } = await source(t);
+  const latest = await table.upsert(rows);
+  const missing = (error) => getIcebergErrorCode(error) === 'CATALOG_NOT_FOUND';
+  const create = LocalTable.create.bind(LocalTable);
+  const interrupt = t.mock.method(LocalTable, 'create', async (...args) => {
+    await create(...args);
+    await assert.rejects(LocalTable.open(target), missing);
+    throw new Error('interrupted before first commit');
+  });
+  await assert.rejects(syncHudiToIceberg(path), /interrupted before first commit/);
+  interrupt.mock.restore();
+  await assert.rejects(LocalTable.open(target), missing);
+  const results = await Promise.all([syncHudiToIceberg(path), syncHudiToIceberg(path)]);
+  assert.deepEqual(results.map(({ status }) => status).sort(), ['created', 'up-to-date']);
+  const mirror = await LocalTable.open(target);
+  assert.equal(mirror.metadataVersion, 1);
+  assert.equal(mirror.properties()['xtable.source.version'], latest.instant);
+  assert.equal(
+    mirror.properties()['xtable.target.snapshot-id'],
+    String(mirror.currentSnapshot()['snapshot-id']),
+  );
+  assert.deepEqual(await read(target), rows);
+});
+
 test('Hudi supports empty tables, concurrent sync and later appends', async (t) => {
   const { path, table, outside: target } = await source(t);
   const initial = await syncHudiToIceberg(path, { target });
@@ -81,6 +107,20 @@ test('Hudi supports empty tables, concurrent sync and later appends', async (t) 
     syncHudiToIceberg(path, { target }),
   ]);
   assert.deepEqual(attempts.map((x) => x.status).sort(), ['up-to-date', 'updated']);
+  assert.deepEqual(await read(target), rows);
+});
+
+test('a copied Hudi mirror cannot publish files into the original mirror', async (t) => {
+  const { path, table, target, outside } = await source(t);
+  const first = await table.append(rows);
+  await syncHudiToIceberg(path);
+  await cp(target, outside, { recursive: true });
+  await first.upsert([{ ...rows[0], amount: 12 }]);
+  const before = await readdir(target, { recursive: true });
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncHudiToIceberg(path, { target: outside, dryRun }), { code: 'TARGET_MISMATCH' });
+  }
+  assert.deepEqual(await readdir(target, { recursive: true }), before);
   assert.deepEqual(await read(target), rows);
 });
 

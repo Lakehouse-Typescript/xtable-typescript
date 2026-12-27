@@ -30,9 +30,9 @@ export interface IcebergCatalogTable {
 export type IcebergLocation = string | URL | IcebergCatalogTable;
 
 export interface SyncOptions {
-  /** Plan the sync and check every file, then return without writing. */
+  /** Validate and report planned changes in a read-only preview. */
   readonly dryRun?: boolean;
-  /** Discard the target metadata and build it again from the current source version. */
+  /** Publish a full replacement from the current source version. */
   readonly rebuild?: boolean;
   /** Files to read at the same time. Defaults to 16. */
   readonly concurrency?: number;

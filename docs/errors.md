@@ -1,6 +1,7 @@
 # Errors and warnings
 
-Every error of this package is an `XTableError` with a stable `code`:
+Use the stable `code` of an `XTableError` to decide how to recover.
+For example, preview a replacement after a change to the target.
 
 ```ts
 import { getXTableErrorCode, syncDeltaToIceberg } from 'xtable-typescript';
@@ -9,7 +10,8 @@ try {
   await syncDeltaToIceberg('/lake/orders');
 } catch (error) {
   if (getXTableErrorCode(error) === 'TARGET_CHANGED') {
-    await syncDeltaToIceberg('/lake/orders', { rebuild: true });
+    const plan = await syncDeltaToIceberg('/lake/orders', { rebuild: true, dryRun: true });
+    console.log(plan.metadataLocation, plan.filesAdded);
   } else {
     throw error;
   }
@@ -20,11 +22,11 @@ try {
 | --- | --- | --- |
 | `INVALID_ARGUMENT` | An option or location has a value that the sync cannot use | Follow the message |
 | `TABLE_NOT_FOUND` | The source table does not exist | Check the location or the name |
-| `UNSUPPORTED_FEATURE` | One of the formats has no counterpart for a type or feature | Change the column or feature that the message names |
+| `UNSUPPORTED_FEATURE` | The sync needs a compatible type, format version or catalog operation | Follow the message. For catalog replacements, a fresh target can use the requested layout |
 | `UNREADABLE_FILE` | The two formats would read a column of a file differently | Rewrite the file that the message names, for example with OPTIMIZE |
 | `CORRUPT_DATA` | Metadata or a deletion vector is damaged | Restore the table to an earlier version |
-| `TARGET_CHANGED` | Another writer added or removed rows in the copy | Sync with `rebuild` to match the source again |
-| `TARGET_MISMATCH` | The target belongs to another table, or it moved | Choose another target, or sync with `rebuild` when it is a copy that you want to replace |
+| `TARGET_CHANGED` | Another writer changed the mirror or its file protection settings | Restore `gc.enabled=false` on an Iceberg mirror or review the extra writes before rebuilding |
+| `TARGET_MISMATCH` | The target moved, belongs to another table or already reflects a newer source version | Check both locations and the source version. Choose a fresh target or rebuild an existing mirror intentionally |
 | `COMMIT_CONFLICT` | Other syncs kept changing the target | Run the sync again |
 
 `rebuild` replaces copies that this package made. Tables of your own at the

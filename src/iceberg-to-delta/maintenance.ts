@@ -13,6 +13,17 @@ const checkpointInterval = 10n;
 const day = 86_400_000;
 const defaultLogRetention = 30 * day;
 
+/** Check for a classic or UUID checkpoint left by a previous attempt. */
+async function hasCheckpoint({ storage }: DeltaStore, version: bigint): Promise<boolean> {
+  const prefix = `${String(version).padStart(20, '0')}.checkpoint.`;
+  const entries = await (storage.listFrom?.('_delta_log', prefix) ?? storage.list('_delta_log'));
+  const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.(?:json|parquet)$/i;
+  return entries.some(
+    ({ name }) =>
+      name === prefix + 'parquet' || (name.startsWith(prefix) && uuid.test(name.slice(prefix.length))),
+  );
+}
+
 /**
  * Writes a checkpoint every few versions and removes what expired from the log. The sync is already
  * published, so a failure becomes a warning.
@@ -21,12 +32,18 @@ export async function maintainLog(
   target: DeltaStore,
   version: bigint,
   options: ReadOptions,
+  existing?: DeltaTable,
 ): Promise<string[]> {
   if (version === 0n || version % checkpointInterval !== 0n) {
     return [];
   }
   try {
-    const table = await target.open();
+    // The log commit may have survived an interruption before checkpointing.
+    if (existing && (await hasCheckpoint(target, version))) {
+      return [];
+    }
+    options.signal?.throwIfAborted();
+    const table = existing ?? (await target.open());
     await table.checkpoint();
     if (target.storage.remove && target.storage.stat) {
       await table.metadataCleanup();

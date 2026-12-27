@@ -5,9 +5,15 @@ import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { XTableError, countOf, defined, errorMessage, getXTableErrorCode } from '../errors.js';
-import { dataFolder, icebergFolder, icebergStore, isIcebergConflict } from '../iceberg-store.js';
+import {
+  dataFolder,
+  icebergFolder,
+  icebergStore,
+  isIcebergConflict,
+  needsTransaction,
+} from '../iceberg-store.js';
 import type { IcebergStore, TableChange, TableDefinition } from '../iceberg-store.js';
-import { pathWithin } from '../locations.js';
+import { pathWithin, resolvedDirectory } from '../locations.js';
 import { parseInterval } from '../intervals.js';
 import { nameMappingProperty, readNameMapping } from '../name-mapping.js';
 import { assertOriginal } from '../origin.js';
@@ -88,7 +94,7 @@ export async function syncDeltaToIceberg(
   const settings = checkOptions(options);
   const source = deltaStore(delta);
   const store = icebergStore(options.target ?? defaultTarget(source));
-  assertSeparate(source, store);
+  await assertSeparate(source, store);
   const sync = new DeltaToIcebergSync(source, store, settings);
   const details = await retryConflicts(settings.signal, () => sync.run());
   if (!settings.dryRun) {
@@ -116,12 +122,16 @@ function defaultTarget({ directory }: DeltaStore): string {
 }
 
 /** Refuses a target directory where one table would delete files of the other. */
-function assertSeparate(source: DeltaStore, store: IcebergStore): void {
+async function assertSeparate(source: DeltaStore, store: IcebergStore): Promise<void> {
   if (source.directory === undefined || !('directory' in store) || typeof store.directory !== 'string') {
     return;
   }
-  const inside = pathWithin(source.directory, store.directory);
-  const around = pathWithin(store.directory, source.directory);
+  const [root, target] = await Promise.all([
+    resolvedDirectory(source.directory),
+    resolvedDirectory(store.directory),
+  ]);
+  const inside = pathWithin(root, target);
+  const around = pathWithin(target, root);
   if (around !== undefined || (inside !== undefined && !/^_(?!delta_log)/.test(inside))) {
     throw new XTableError(
       'INVALID_ARGUMENT',
@@ -131,6 +141,8 @@ function assertSeparate(source: DeltaStore, store: IcebergStore): void {
 }
 
 interface SyncPlan {
+  /** The layout whose column IDs the next snapshot can reuse. */
+  readonly priorLayout: IcebergTable | undefined;
   readonly schema: SchemaPlan;
   readonly formatVersion: 2 | 3;
   readonly repartitioned: boolean;
@@ -147,21 +159,17 @@ interface TrimmedTable {
 }
 
 class DeltaToIcebergSync {
-  #rebuild: boolean;
-
   constructor(
     readonly source: DeltaStore,
     readonly store: IcebergStore,
     readonly settings: Settings,
-  ) {
-    this.#rebuild = settings.rebuild ?? false;
-  }
+  ) {}
 
   async run(): Promise<DeltaToIcebergDetails> {
-    const { dryRun, signal } = this.settings;
-    // The target loads first, so the Delta version can only be the same or newer.
+    const { dryRun, signal, rebuild } = this.settings;
+    // Load the target first so a concurrent sync cannot move it ahead of our source read.
     const loaded = await this.store.load(signal).catch((cause: unknown) => {
-      if (!this.#rebuild || getIcebergErrorCode(cause) !== 'INVALID_METADATA') {
+      if (!rebuild || getIcebergErrorCode(cause) !== 'INVALID_METADATA') {
         throw cause;
       }
       throw new XTableError(
@@ -171,15 +179,16 @@ class DeltaToIcebergSync {
         { cause },
       );
     });
-    const table = this.#rebuild ? undefined : loaded;
-    if (loaded && this.#rebuild) {
-      // Only a table that a sync made can be made again.
-      readTargetState(loaded, this.store);
+    const table = rebuild ? undefined : loaded;
+    // Only a table that a sync made can be made again.
+    const replacing = loaded && rebuild ? readTargetState(loaded, this.store) : undefined;
+    if (replacing && this.store.catalog && !this.store.catalog.replaceTransaction) {
+      throw needsTransaction(this.store.name);
     }
     const delta = await this.source.open();
     assertOriginal(delta.metadata.configuration, this.source.location);
     const state = table && (await this.#checkTarget(table, delta));
-    const formatVersion = this.#formatVersion(delta, table);
+    const formatVersion = this.#formatVersion(delta, this.store.catalog ? loaded : table);
     if (
       table?.metadata['format-version'] === formatVersion &&
       state?.sourceVersion === delta.version &&
@@ -188,16 +197,13 @@ class DeltaToIcebergSync {
       const trimmed = dryRun ? { table, warnings: [] } : await this.#trim(table, delta);
       return result('up-to-date', delta, trimmed.table, { formatVersion, warnings: trimmed.warnings });
     }
-    const plan = await this.#plan(delta, table, state, formatVersion);
+    const layout = this.store.catalog && replacing?.sourceId === delta.metadata.id ? loaded : table;
+    const plan = await this.#plan(delta, layout, state, formatVersion);
     const status = state?.sourceVersion === undefined ? 'created' : 'updated';
     if (dryRun) {
-      return result(status, delta, table, plan);
+      return result(status, delta, loaded, plan);
     }
-    if (loaded && this.#rebuild) {
-      await this.store.drop(signal);
-      this.#rebuild = false;
-    }
-    const committed = await this.#commit(delta, table, plan);
+    const committed = await this.#commit(delta, loaded, plan);
     const trimmed = await this.#trim(committed, delta);
     return result(status, delta, trimmed.table, {
       ...plan,
@@ -231,7 +237,13 @@ class DeltaToIcebergSync {
     };
     const schema = planSchema(delta, existing, formatVersion);
     const repartitioned = table !== undefined && !partitionsMatch(table, schema);
-    const files = await planFiles(this.source, delta, table, repartitioned);
+    // A replacement starts with an empty snapshot, even when it keeps the old layout.
+    const files = await planFiles(
+      this.source,
+      delta,
+      this.settings.rebuild ? undefined : table,
+      repartitioned,
+    );
     const synced = () =>
       state?.rewritten ? Promise.resolve(undefined) : versionIfPresent(delta, state?.sourceVersion);
     const deletes = await planDeletes(this.source, files, synced, {
@@ -242,6 +254,7 @@ class DeltaToIcebergSync {
     const added = [...files.added, ...deletes.restored];
     const prepared = await this.#prepare({ ...files, added }, schema, table);
     return {
+      priorLayout: table,
       schema: { ...schema, mapping: prepared.mapping },
       formatVersion,
       repartitioned,
@@ -284,6 +297,12 @@ class DeltaToIcebergSync {
     }
     const current = table.metadata['format-version'] >= 3 ? 3 : 2;
     if (requested !== undefined && requested < current) {
+      if (this.store.location === undefined) {
+        throw new XTableError(
+          'UNSUPPORTED_FEATURE',
+          `${this.store.name} uses Iceberg v${current}. Choose a new --target for format version ${requested}`,
+        );
+      }
       throw new XTableError(
         'INVALID_ARGUMENT',
         `${this.store.name} has format version ${current}. Sync with the rebuild option to lower it`,
@@ -292,19 +311,24 @@ class DeltaToIcebergSync {
     return requested ?? current;
   }
 
-  #definition(delta: DeltaTable, { schema, formatVersion }: SyncPlan): TableDefinition {
+  #definition(delta: DeltaTable, { schema, formatVersion, priorLayout }: SyncPlan): TableDefinition {
     const { properties, ...placement } = this.store.placement(this.source.location);
+    // Catalog replacement assigns IDs by name. Start from the known layout and
+    // apply renames by ID inside the transaction before writing the new files.
+    const spec = priorLayout?.spec();
     return {
       ...placement,
-      schema: icebergSchema(schema),
+      schema: priorLayout?.schema ?? icebergSchema(schema),
       partitionSpec: {
-        'spec-id': 0,
-        fields: schema.partitionFields.map(({ id, name }, index) => ({
-          'field-id': 1000 + index,
-          'source-id': id,
-          name,
-          transform: 'identity',
-        })),
+        'spec-id': spec?.['spec-id'] ?? 0,
+        fields:
+          spec?.fields.map((field) => ({ ...field })) ??
+          schema.partitionFields.map(({ id, name }, index) => ({
+            'field-id': 1000 + index,
+            'source-id': id,
+            name,
+            transform: 'identity',
+          })),
       },
       formatVersion,
       properties: {
@@ -321,19 +345,22 @@ class DeltaToIcebergSync {
       const { signal } = this.settings;
       const work = async (change: TableChange) => {
         await applyLayout(change, plan);
+        if (plan.schemaChanged && !sameFields(change.table.schema.fields, plan.schema.fields)) {
+          throw new XTableError(
+            'UNSUPPORTED_FEATURE',
+            'The updated field IDs differ from the source. Choose a new --target.',
+          );
+        }
         await this.#applyFiles(change, delta, plan, written);
         await change.updateProperties(syncProperties(delta, change.table));
       };
-      if (!base) {
-        const definition = this.#definition(delta, plan);
-        if (this.store.createWithChange) {
-          return await this.store.createWithChange(definition, work, signal);
-        }
-        base = await this.store.create(definition, signal);
+      if (!base || this.settings.rebuild) {
+        return await this.store.publish(this.#definition(delta, plan), base, work, signal);
       }
       return await this.store.change(base, work, signal);
     } catch (error) {
-      if (getXTableErrorCode(error) === 'COMMIT_CONFLICT') {
+      // A catalog may already reference these files after a lost reply and retry.
+      if (!this.store.catalog && getXTableErrorCode(error) === 'COMMIT_CONFLICT') {
         await Promise.allSettled(written.map((path) => this.store.io.delete(path)));
       }
       throw error;

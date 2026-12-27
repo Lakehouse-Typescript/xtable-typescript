@@ -9,8 +9,8 @@ const result = await syncIcebergToDelta('/lake/events');
 | Option | Meaning |
 | --- | --- |
 | `target` | A local folder or a [storage adapter](catalogs-and-storage.md). Defaults to the folder of a local Iceberg table |
-| `dryRun` | Plans the sync, checks every new file and writes nothing |
-| `rebuild` | Writes a Delta version with the current Iceberg snapshot and nothing from earlier versions |
+| `dryRun` | Checks new files and changed deletes in a read-only preview |
+| `rebuild` | Publishes a new Delta version containing the current Iceberg snapshot |
 | `concurrency` | Files to read at the same time. Defaults to 16 |
 | `signal` | Stops the sync |
 
@@ -53,6 +53,9 @@ expiry, so that the Delta table points to the new files.
 Keep the cleanup of data files in Iceberg. The Delta table is set up so that
 VACUUM keeps every file that Iceberg may still use. The sync writes a
 checkpoint every ten versions and cleans up the Delta log by itself.
+If a checkpoint is interrupted, a repeat sync at that version completes it
+and keeps the same Delta version. A dry run leaves maintenance for the next
+regular sync.
 
 Spark's `remove_orphan_files` skips the `_delta_log` and `_xtable` folders. With
 `iceberg-typescript`, pass the data folder:

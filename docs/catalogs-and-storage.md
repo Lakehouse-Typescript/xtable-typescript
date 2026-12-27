@@ -31,11 +31,25 @@ await syncDeltaToIceberg(
 );
 ```
 
-The first sync registers the table in the catalog, and later syncs commit to it.
+The first sync publishes the complete mirror through a catalog transaction
+or registers the finished metadata file. Later syncs commit to that table.
 The namespace has to exist. The Iceberg table gets the location of the Delta
 table and keeps its metadata in the `_iceberg` folder there, so give the
 namespace a location that contains the Delta table, such as `s3://lake/sales`.
 Set `location` next to `table` to place a new table somewhere else.
+Choose a location whose catalog permissions cover the shared Parquet files.
+
+## Rebuild a catalog mirror
+
+A rebuild uses the catalog's `replaceTransaction` method. The previous table
+remains available until the catalog accepts the new metadata. A preview checks
+that the adapter supports replacement. When the source table is the same,
+XTable starts with the existing field IDs and applies column renames inside
+the transaction. It checks the resulting schema before writing the files.
+
+Choose a fresh table name for a lower format version, a catalog that assigns
+different field IDs, or an adapter that supports creation only. Verify the
+new table before directing readers to it.
 
 ## Iceberg in a catalog to Delta
 

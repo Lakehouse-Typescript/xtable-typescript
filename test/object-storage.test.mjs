@@ -43,6 +43,10 @@ for (const root of roots) {
     const rows = await rowsOf(iceberg);
     assert.equal(rows.length, 10);
     assert.deepEqual(rows, await rowsOf(await openTable(orders.storage)));
+    const rebuilt = await syncDeltaToIceberg(orders, { target, rebuild: true });
+    assert.notEqual(rebuilt.metadataLocation, iceberg.metadataLocation);
+    assert.deepEqual(await rowsOf(await catalog.loadTable(target.table)), rows);
+    assert.deepEqual(await rowsOf(iceberg), rows);
 
     const events = { storage: bucket.delta(`${root}/db/events`), location: `${root}/db/events` };
     const source = { catalog, table: { namespace: ['db'], name: 'events' }, io };

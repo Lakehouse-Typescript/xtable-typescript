@@ -116,7 +116,8 @@ engine:
 spark.read.format("iceberg").load("/lake/orders/_iceberg")
 
 # PyIceberg, with result.metadataLocation
-StaticTable.from_metadata("file:///lake/orders/_iceberg/metadata/v2.metadata.json")
+from pyiceberg.table import StaticTable
+StaticTable.from_metadata("file:///lake/orders/_iceberg/metadata/v1.metadata.json")
 ```
 
 The other direction writes a Delta log into the folder of the Iceberg table:
@@ -128,8 +129,8 @@ const result = await syncIcebergToDelta('/lake/events');
 console.log(result.status, result.version, result.filesAdded);
 ```
 
-Each sync publishes one complete version, also when several syncs run at the same
-time.
+Readers see the previous version until the new data files, deletes and schema
+are ready. A sync publishes them together in one commit.
 
 ## What a sync carries over
 
@@ -141,14 +142,16 @@ time.
 | Statistics | Minimum, maximum and null counts, for file skipping | Minimum, maximum and null counts, for file skipping |
 | History | Each sync adds a snapshot, kept as long as Delta keeps its files | Each sync adds a version, with a checkpoint every ten versions |
 
-Every file is checked before the table is published. When the two formats would
-read a column differently, the sync stops with an error that names the file and
-the column.
+The first sync checks every data file. Later syncs reuse earlier checks where
+the layout still matches. An error identifies the file and column when the
+formats would read them differently.
 
 ## Guides
 
 - [Delta to Iceberg](docs/delta-to-iceberg.md): format versions, history and
   the checks of each file.
+- [Hudi to Iceberg](docs/hudi-to-iceberg.md) covers local Copy-on-Write tables,
+  upserts and file retention.
 - [Iceberg to Delta](docs/iceberg-to-delta.md): column mapping, partitions and
   table maintenance.
 - [Catalogs and object storage](docs/catalogs-and-storage.md): REST and SQL
@@ -159,9 +162,7 @@ the column.
 
 ## Distinguish a preview from a completed sync
 
-All three sync functions return a result tagged with `dryRun`. A Delta-to-Iceberg rebuild verifies the existing mirror before replacing it.
-If the Iceberg metadata is corrupt, sync to a new empty `--target` and verify
-the rows before switching readers. The damaged table stays in place.
+All three sync functions return a result tagged with `dryRun`.
 
 With `dryRun: true`,
 TypeScript infers `HudiToIcebergPreview`, `DeltaToIcebergPreview` or `IcebergToDeltaPreview`.
@@ -169,18 +170,38 @@ The status and counts describe proposed changes. Target versions describe
 the existing table and can be `undefined` for a planned creation.
 
 `concurrency` bounds parallel file reads (16 by default). Aborting stops
-pending work at the next cancellation check. Files already staged can
-remain, and a published commit stays visible. After an interrupted write,
-open the target or run a fresh preview to see which changes remain.
+pending work at the next cancellation check.
 
 ## Inspect the target before applying a preview
 
 With `dryRun: true`, `targetState` describes the table before synchronization. The `missing` case plans creation. The `existing` case provides `metadataLocation` for Iceberg or `version` for Delta, even when a rebuild plans to replace that table. Use `status` to see the proposed action.
 
+## Resume an interrupted sync
+
+Run the same sync with `--dry-run --json` to see what remains. A regular sync
+reads the last published version and applies the remaining changes. If the
+commit succeeded before the interruption, the retry reports `up-to-date`
+when the source is unchanged. Files staged before an interruption can remain
+on disk.
+
+Use `--rebuild` for an intentional replacement. The current mirror stays
+readable while the replacement is prepared. For damaged metadata, choose a
+fresh `--target` and verify the rows before switching readers.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`,
 `npm run format:check` and `npm run check:package`.
+
+The optional interoperability check interrupts CLI processes during writes.
+PyIceberg and delta-rs then read the published rows before and after retry.
+Run it locally from the repository with a Python environment of your choice.
+
+```sh
+python3 -m venv /tmp/xtable-interop
+/tmp/xtable-interop/bin/python -m pip install 'pyiceberg[pyarrow]>=0.12' 'deltalake>=1.7' pyroaring
+PYTHON=/tmp/xtable-interop/bin/python npm run check:interop
+```
 
 [lh-pkg]: https://www.npmjs.com/package/xtable-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

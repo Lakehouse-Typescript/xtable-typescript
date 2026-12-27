@@ -1,5 +1,6 @@
 import { S3Storage } from 'delta-typescript/s3';
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
+import type { PostgreSQLCatalog } from 'iceberg-typescript/catalog-sql';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import { localFileIO } from 'iceberg-typescript/storage';
 import {
@@ -19,6 +20,8 @@ import type {
 const rest = await RestCatalog.connect('http://localhost:8181', { fileIO: () => localFileIO });
 const sql = await SQLiteCatalog.open('catalog.db', { name: 'lake', warehouse: '/lake' });
 const table = { namespace: ['sales'], name: 'orders' };
+declare const postgres: PostgreSQLCatalog;
+await syncDeltaToIceberg('/lake/orders', { target: { catalog: postgres, table }, rebuild: true });
 const storage = new S3Storage({ bucket: 'lake', prefix: 'orders' });
 const signal = AbortSignal.timeout(60_000);
 

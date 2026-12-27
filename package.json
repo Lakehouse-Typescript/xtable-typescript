@@ -59,7 +59,8 @@
     "format:check": "prettier --check src test scripts",
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
-    "check:package": "node scripts/check-package.mjs"
+    "check:package": "node scripts/check-package.mjs",
+    "check:interop": "npm run build && node scripts/check-interop.mjs"
   },
   "dependencies": {
     "delta-typescript": ">=0.5.0",

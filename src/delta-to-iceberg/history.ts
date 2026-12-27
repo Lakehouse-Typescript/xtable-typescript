@@ -1,16 +1,12 @@
-import type { DeepReadonly } from 'iceberg-typescript';
 import { EntryStatus, ManifestContent, readManifest, readManifestList } from 'iceberg-typescript/manifests';
 import type { ManifestFile } from 'iceberg-typescript/manifests';
 import { indexSchema, schemaFor, specsFor } from 'iceberg-typescript/metadata';
-import type { Snapshot } from 'iceberg-typescript/metadata';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
 import { dataFolder, metadataFolder } from '../iceberg-store.js';
 import type { IcebergStore } from '../iceberg-store.js';
 import { mappedNames, readNameMapping } from '../name-mapping.js';
 import { deleteFilePrefix } from './deletes.js';
-
-type RetainedSnapshot = DeepReadonly<Snapshot>;
 
 const day = 86_400_000;
 
@@ -28,11 +24,8 @@ export async function trimHistory(
   options: HistoryOptions,
 ): Promise<IcebergTable> {
   const now = Date.now();
-  const older = olderSnapshots(table);
-  // A snapshot is also gone for good when its columns no longer map to names in the data files.
-  const unreadable = older.filter((snapshot) => !isMapped(table, snapshot)).map(timestampOf);
-  const cutoff = Math.max(now - options.retentionMs, ...unreadable.map((time) => time + 1));
-  if (!older.some((snapshot) => timestampOf(snapshot) < cutoff)) {
+  const cutoff = expirationCutoff(table, now - options.retentionMs);
+  if (cutoff === undefined) {
     return table;
   }
   const trimmed = await store.expire(table, cutoff, options.signal);
@@ -41,19 +34,32 @@ export async function trimHistory(
   return trimmed;
 }
 
-function olderSnapshots(table: IcebergTable): readonly RetainedSnapshot[] {
-  const current = table.metadata['current-snapshot-id'];
-  return (table.metadata.snapshots ?? []).filter((snapshot) => snapshot['snapshot-id'] !== current);
-}
-
-function timestampOf(snapshot: RetainedSnapshot): number {
-  return Number(snapshot['timestamp-ms']);
-}
-
-function isMapped({ metadata }: IcebergTable, snapshot: RetainedSnapshot): boolean {
+/** Check each schema once, even when thousands of snapshots share it. */
+function expirationCutoff({ metadata }: IcebergTable, cutoff: number): number | undefined {
+  const latest = new Map<number | undefined, number>();
+  let oldest = Infinity;
+  for (const snapshot of metadata.snapshots ?? []) {
+    if (snapshot['snapshot-id'] === metadata['current-snapshot-id']) {
+      continue;
+    }
+    const time = Number(snapshot['timestamp-ms']);
+    oldest = Math.min(oldest, time);
+    const id = snapshot['schema-id'] ?? metadata['current-schema-id'];
+    if (time >= cutoff && time > (latest.get(id) ?? -Infinity)) {
+      latest.set(id, time);
+    }
+  }
+  if (latest.size === 0) {
+    return oldest < cutoff ? cutoff : undefined;
+  }
   const names = mappedNames(readNameMapping(metadata.properties ?? {}));
-  const schema = schemaFor(metadata, snapshot['schema-id'] ?? metadata['current-schema-id']);
-  return [...indexSchema(schema).keys()].every((id) => names.has(id));
+  for (const [id, time] of latest) {
+    // Expire through the last snapshot whose columns lost their storage names.
+    if ([...indexSchema(schemaFor(metadata, id)).keys()].some((field) => !names.has(field))) {
+      cutoff = Math.max(cutoff, time + 1);
+    }
+  }
+  return oldest < cutoff ? cutoff : undefined;
 }
 
 /**

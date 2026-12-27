@@ -2,18 +2,24 @@
 
 ```text
 xtable delta-to-iceberg <delta table> [options]
+xtable hudi-to-iceberg <local Copy-on-Write table> [options]
 xtable iceberg-to-delta <iceberg table> [options]
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--target <table>` | Where the other format goes. Defaults to the same table folder |
+| `--target <table>` | Local Iceberg mirrors default to the source's `_iceberg` folder. A local Delta log defaults to the Iceberg table folder |
 | `--rest <url>` | Iceberg REST catalog |
 | `--warehouse <name>` | Warehouse of the REST catalog |
 | `--format-version <2\|3>` | Iceberg format version for `delta-to-iceberg` |
-| `--rebuild` | Make the metadata of the target again from the current source |
-| `--dry-run` | Check every file and report the changes without writing |
+| `--rebuild` | Rebuild the mirror for `delta-to-iceberg` or `iceberg-to-delta` |
+| `--dry-run` | Check the planned changes and report the current target in a read-only preview |
 | `--json` | Print the result as JSON |
+| `--version` | Print the installed version |
+| `-h`, `--help` | Show usage and available options |
+
+The [Hudi command](hudi-to-iceberg.md) accepts a local `--target`, `--dry-run`
+and `--json`.
 
 The exit code is 0 for a finished sync, 1 for an error and 130 after Ctrl+C.
 
@@ -37,9 +43,9 @@ S3 credentials come from the usual places of the AWS SDK.
 
 ## Scheduled runs
 
-A sync compares both tables and brings over the difference, so any schedule
-works. A run without changes reads the two metadata files and ends. This cron
-line syncs every five minutes:
+A sync compares both tables and brings over the difference. A run that reports
+`up-to-date` can also finish a pending checkpoint or expire old snapshots.
+This cron entry syncs every five minutes.
 
 ```text
 */5 * * * * cd /srv/lake && npx xtable delta-to-iceberg /lake/orders
