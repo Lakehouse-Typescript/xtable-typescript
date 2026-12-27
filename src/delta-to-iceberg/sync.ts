@@ -389,7 +389,13 @@ class DeltaToIcebergSync {
       })),
       { ...this.settings, io: this.store.io, folder: dataFolder(table), formatVersion },
     );
-    written.push(...new Set(addDeleteFiles.map(({ path }) => path)));
+    const deletePaths = new Set<string>();
+    for (const file of addDeleteFiles) {
+      deletePaths.add(file.path);
+    }
+    for (const path of deletePaths) {
+      written.push(path);
+    }
     const { first, last } = planRemovals(plan);
     await this.#rowDelta(change, first, { 'xtable.partial': 'true' });
     await this.#rowDelta(

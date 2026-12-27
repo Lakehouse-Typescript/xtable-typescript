@@ -28,7 +28,10 @@ npm install delta-typescript iceberg-typescript
 ```
 
 Save `mirror.mjs` and run `node mirror.mjs`. It prints `created`, `42n`, and
-`up-to-date`. The temporary folder is removed at the end.
+`up-to-date`. The first sync creates Iceberg metadata in `_iceberg` and
+the scan reads the ID from the shared Parquet file. The second sync sees
+the same Delta version, so it can reuse the mirror. The example removes the
+temporary directory at the end.
 
 ```js
 import { mkdtemp, rm } from 'node:fs/promises';

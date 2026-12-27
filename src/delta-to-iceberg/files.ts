@@ -164,7 +164,12 @@ export async function planDeletes(
     const before = new Map(
       (await synced())?.files().map((file) => [file.path, vectorKey(file.deletionVector)]),
     );
-    changed.push(...candidates.filter(({ add }) => before.get(add.path) !== vectorKey(add.deletionVector)));
+    for (const candidate of candidates) {
+      const { add } = candidate;
+      if (before.get(add.path) !== vectorKey(add.deletionVector)) {
+        changed.push(candidate);
+      }
+    }
   }
   const read = async (files: readonly SourceFile[]) => {
     const rows = await mapConcurrent(files, concurrency, async ({ add }) =>
