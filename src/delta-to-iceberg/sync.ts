@@ -31,14 +31,12 @@ import { deltaStore } from '../delta-store.js';
 import type { DeltaStore } from '../delta-store.js';
 import {
   assertOnlyRewritten,
-  assertSameSource,
   creationProperties,
   readTargetState,
   snapshotSummary,
   syncProperties,
-  versionIfPresent,
+  verifiedSnapshot,
 } from './target.js';
-import type { TargetState } from './target.js';
 
 export interface DeltaToIcebergOptions extends SyncOptions {
   /** Where to keep the Iceberg table. Defaults to `_iceberg` inside a local Delta table. */
@@ -192,13 +190,13 @@ class DeltaToIcebergSync {
     if (
       table?.metadata['format-version'] === formatVersion &&
       state?.sourceVersion === delta.version &&
-      !state.rewritten
+      state.synced !== undefined
     ) {
       const trimmed = dryRun ? { table, warnings: [] } : await this.#trim(table, delta);
       return result('up-to-date', delta, trimmed.table, { formatVersion, warnings: trimmed.warnings });
     }
     const layout = this.store.catalog && replacing?.sourceId === delta.metadata.id ? loaded : table;
-    const plan = await this.#plan(delta, layout, state, formatVersion);
+    const plan = await this.#plan(delta, layout, state?.synced, formatVersion);
     const status = state?.sourceVersion === undefined ? 'created' : 'updated';
     if (dryRun) {
       return result(status, delta, loaded, plan);
@@ -211,23 +209,23 @@ class DeltaToIcebergSync {
     });
   }
 
-  async #checkTarget(table: IcebergTable, delta: DeltaTable): Promise<TargetState> {
+  async #checkTarget(table: IcebergTable, delta: DeltaTable) {
     const state = readTargetState(table, this.store);
     assertOnlyRewritten(table, this.store);
-    await assertSameSource(delta, state, this.store);
     if (this.store.location !== undefined && table.location() !== this.store.location) {
       throw new XTableError(
         'TARGET_MISMATCH',
         `${this.store.name} was made at ${table.location()}. Sync with the rebuild option to make it here`,
       );
     }
-    return state;
+    const synced = await verifiedSnapshot(delta, state, this.store, this.source.location);
+    return { ...state, synced: state.rewritten ? undefined : synced };
   }
 
   async #plan(
     delta: DeltaTable,
     table: IcebergTable | undefined,
-    state: TargetState | undefined,
+    synced: DeltaTable | undefined,
     formatVersion: 2 | 3,
   ): Promise<SyncPlan> {
     const existing = table && {
@@ -244,9 +242,8 @@ class DeltaToIcebergSync {
       this.settings.rebuild ? undefined : table,
       repartitioned,
       schema,
+      synced === undefined,
     );
-    const synced = () =>
-      state?.rewritten ? Promise.resolve(undefined) : versionIfPresent(delta, state?.sourceVersion);
     const deletes = await planDeletes(this.source, files, synced, {
       ...this.settings,
       formatVersion,
@@ -353,7 +350,7 @@ class DeltaToIcebergSync {
           );
         }
         await this.#applyFiles(change, delta, plan, written);
-        await change.updateProperties(syncProperties(delta, change.table));
+        await change.updateProperties(syncProperties(delta, change.table, this.source.location));
       };
       if (!base || this.settings.rebuild) {
         return await this.store.publish(this.#definition(delta, plan), base, work, signal);

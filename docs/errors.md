@@ -26,7 +26,7 @@ try {
 | `UNREADABLE_FILE` | The two formats would read a column of a file differently | Rewrite the file that the message names, for example with OPTIMIZE |
 | `CORRUPT_DATA` | Metadata or a deletion vector is damaged | Restore the table to an earlier version |
 | `TARGET_CHANGED` | Another writer changed the mirror or its file protection settings | Restore `gc.enabled=false` on an Iceberg mirror or review the extra writes before rebuilding |
-| `TARGET_MISMATCH` | The target moved, belongs to another table or already reflects a newer source version | Check both locations and the source version. Choose a fresh target or rebuild an existing mirror intentionally |
+| `TARGET_MISMATCH` | The target moved, belongs to another table, reflects a newer source version or needs a matching Delta snapshot fingerprint | Check both locations and the source version. Choose a fresh target or [preview a rebuild](delta-to-iceberg.md#verify-a-restored-delta-table) |
 | `COMMIT_CONFLICT` | Other syncs kept changing the target | Run the sync again |
 
 `rebuild` replaces copies that this package made. Tables of your own at the

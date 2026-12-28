@@ -39,7 +39,7 @@ try {
 }
 ```
 
-Expect `created`, `42n` and `up-to-date`. The first sync writes Iceberg metadata to `_iceberg`. The second reuses the mirror because the Delta version is unchanged. The script removes its temporary directory on exit.
+Expect `created`, `42n` and `up-to-date`. The first sync writes Iceberg metadata to `_iceberg`. The second verifies the Delta snapshot and reuses the mirror. The script removes its temporary directory on exit.
 
 ## Sync an existing table
 

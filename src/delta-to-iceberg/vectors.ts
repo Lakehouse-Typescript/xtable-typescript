@@ -44,6 +44,12 @@ async function readFrame(
 export function vectorKey(vector: DeletionVector | null | undefined): string | undefined {
   // Numbers from a checkpoint are bigints, and numbers from a commit file are not.
   return vector
-    ? [vector.storageType, vector.pathOrInlineDv, vector.offset ?? '', vector.cardinality].join(' ')
+    ? JSON.stringify([
+        vector.storageType,
+        vector.pathOrInlineDv,
+        vector.offset ?? null,
+        String(vector.sizeInBytes),
+        String(vector.cardinality),
+      ])
     : undefined;
 }

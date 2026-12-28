@@ -66,6 +66,24 @@ tables share, and the sync itself removes old Iceberg metadata after
 After you move or copy the folder of a table, sync once with `rebuild`, because
 Iceberg metadata holds absolute locations.
 
+## Verify a restored Delta table
+
+Each sync records a fingerprint of the Delta source location, schema, reader
+settings, partitions, active files, column statistics and deletion vectors in the Iceberg
+property `xtable.source.fingerprint`. A preview and a regular sync both check
+the last mirrored version. A Delta `RESTORE` commit advances the log normally.
+If Delta log retention has expired that version, XTable compares the live
+files, refreshes changed or unverified file metrics and reads the current
+deletion vectors again. Equivalent JSON and structured checkpoint statistics
+share the same fingerprint.
+
+A backup can reuse the same table ID and version for different rows. When
+the saved version differs, XTable reports `TARGET_MISMATCH` and keeps the
+published mirror intact. Confirm the source location, then preview the
+replacement with `{ rebuild: true, dryRun: true }`. Use `{ rebuild: true }`
+to publish it, or choose a fresh target. Use the same one-time rebuild to
+upgrade a mirror created before XTable recorded fingerprints.
+
 ## Rebuild a local mirror
 
 A rebuild writes the next numbered metadata file in the same directory.

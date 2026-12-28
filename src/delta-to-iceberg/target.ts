@@ -1,14 +1,20 @@
+import { createHash } from 'node:crypto';
 import { getDeltaErrorCode } from 'delta-typescript';
 import type { DeltaTable } from 'delta-typescript';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { XTableError } from '../errors.js';
 import type { IcebergStore } from '../iceberg-store.js';
+import { storageKey } from '../locations.js';
 import { sourceFormatProperty } from '../origin.js';
+import { sourceMetricsKey } from './metrics.js';
+import { planSchema } from './schema.js';
+import { vectorKey } from './vectors.js';
 
 const properties = {
   sourceFormat: sourceFormatProperty,
   sourceId: 'xtable.source.id',
   sourceVersion: 'xtable.source.version',
+  fingerprint: 'xtable.source.fingerprint',
   snapshotId: 'xtable.target.snapshot-id',
 } as const;
 
@@ -17,6 +23,7 @@ export interface TargetState {
   readonly sourceId: string;
   /** Undefined when the table was created but never filled. */
   readonly sourceVersion: bigint | undefined;
+  readonly fingerprint: string | undefined;
   /** Maintenance rewrote files after the last sync without changing rows. */
   readonly rewritten: boolean;
 }
@@ -34,13 +41,61 @@ export function creationProperties(delta: DeltaTable): Record<string, string> {
 export function syncProperties(
   delta: DeltaTable,
   table: IcebergTable<string | undefined>,
+  sourceLocation: string,
 ): Record<string, string> {
   const snapshot = table.currentSnapshot();
   return {
     [properties.sourceId]: delta.metadata.id,
     [properties.sourceVersion]: String(delta.version),
+    [properties.fingerprint]: snapshotFingerprint(delta, sourceLocation),
     [properties.snapshotId]: snapshot ? String(snapshot['snapshot-id']) : '',
   };
+}
+
+function sortedEntries(values: Readonly<Record<string, string | null>>) {
+  return Object.keys(values)
+    .sort()
+    .map((key) => [key, values[key]]);
+}
+
+/** Identify the logical snapshot independently of checkpoint row order and integer decoding. */
+function snapshotFingerprint(delta: DeltaTable, location: string): string {
+  const { metadata, protocol } = delta;
+  const hash = createHash('sha256').update(
+    JSON.stringify([
+      storageKey(location),
+      metadata.id,
+      String(delta.version),
+      metadata.schemaString,
+      metadata.partitionColumns,
+      sortedEntries(metadata.configuration),
+      metadata.format.provider,
+      sortedEntries(metadata.format.options),
+      protocol.minReaderVersion,
+      protocol.readerFeatures?.toSorted() ?? [],
+    ]),
+  );
+  const statistics = createHash('sha256');
+  const metricKey = sourceMetricsKey(planSchema(delta, undefined, 3));
+  const files = delta.files().toSorted((a, b) => {
+    if (a.path === b.path) {
+      return 0;
+    }
+    return a.path < b.path ? -1 : 1;
+  });
+  for (const file of files) {
+    hash.update(
+      JSON.stringify([
+        file.path,
+        String(file.size),
+        String(file.modificationTime),
+        sortedEntries(file.partitionValues),
+        vectorKey(file.deletionVector),
+      ]),
+    );
+    statistics.update(metricKey(file));
+  }
+  return 'v1:' + hash.digest('hex') + ':' + statistics.digest('hex');
 }
 
 export function snapshotSummary(delta: DeltaTable): Record<string, string> {
@@ -70,6 +125,7 @@ export function readTargetState(table: IcebergTable, store: IcebergStore): Targe
   return {
     sourceId,
     sourceVersion: version === undefined ? undefined : BigInt(version),
+    fingerprint: values[properties.fingerprint],
     rewritten: (values[properties.snapshotId] ?? '') !== currentId(table),
   };
 }
@@ -108,33 +164,59 @@ function currentId(table: IcebergTable): string {
 }
 
 /**
- * Tells whether the Iceberg table was made from this Delta table. Replacing a Delta table can give
- * it a new ID, but the version of the last sync still carries the old one.
+ * A restored log can reuse a table ID and version with different deleted rows.
+ * Only reuse vectors from the exact snapshot that the mirror published.
  */
-export async function assertSameSource(
+export async function verifiedSnapshot(
   delta: DeltaTable,
   state: TargetState,
   store: IcebergStore,
-): Promise<void> {
-  if (state.sourceId === delta.metadata.id) {
-    if (state.sourceVersion !== undefined && state.sourceVersion > delta.version) {
-      throw new XTableError(
-        'TARGET_MISMATCH',
-        `${store.name} already mirrors Delta version ${state.sourceVersion}. The source only has version ${delta.version}. Check the source or sync with rebuild to replace the mirror.`,
-      );
-    }
-    return;
+  sourceLocation: string,
+): Promise<DeltaTable | undefined> {
+  const { sourceId, sourceVersion, fingerprint } = state;
+  if (sourceId === delta.metadata.id && sourceVersion !== undefined && sourceVersion > delta.version) {
+    throw new XTableError(
+      'TARGET_MISMATCH',
+      `${store.name} already mirrors Delta version ${sourceVersion}. The source only has version ${delta.version}. Check the source or sync with rebuild to replace the mirror.`,
+    );
   }
-  const synced = await versionIfPresent(delta, state.sourceVersion);
-  if (synced?.metadata.id !== state.sourceId) {
+  // A Delta replacement may assign a new ID. Check the version that the mirror actually read.
+  const synced = sourceVersion === delta.version ? delta : await versionIfPresent(delta, sourceVersion);
+  if ((synced ?? delta).metadata.id !== sourceId) {
     throw new XTableError(
       'TARGET_MISMATCH',
       `${store.name} was made from another Delta table. Sync with the rebuild option to replace it`,
     );
   }
+  if (sourceVersion !== undefined && (!fingerprint || !/^v1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(fingerprint))) {
+    throw new XTableError(
+      'TARGET_MISMATCH',
+      `${store.name} needs a Delta snapshot fingerprint. Sync once with rebuild or choose a new --target.`,
+    );
+  }
+  if (!synced || !fingerprint) {
+    return;
+  }
+  const actual = snapshotFingerprint(synced, sourceLocation);
+  if (actual !== fingerprint) {
+    // Delta can intentionally omit all statistics on checkpoint. Refresh
+    // unverified bounds from the live files without trusting a changed log.
+    if (
+      actual.split(':')[1] === fingerprint.split(':')[1] &&
+      synced.metadata.configuration['delta.checkpoint.writeStatsAsJson']?.toLowerCase() === 'false' &&
+      synced.files().every((file) => !file.stats && !file.stats_parsed)
+    ) {
+      return;
+    }
+    throw new XTableError(
+      'TARGET_MISMATCH',
+      `Delta version ${sourceVersion} differs from the snapshot mirrored at ${store.name}. Check the source or sync with rebuild to replace the mirror.`,
+    );
+  }
+  return synced;
 }
 
-export async function versionIfPresent(
+async function versionIfPresent(
   delta: DeltaTable,
   version: bigint | undefined,
 ): Promise<DeltaTable | undefined> {
