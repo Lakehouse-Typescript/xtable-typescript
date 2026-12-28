@@ -36,7 +36,9 @@ function identityNames(table: HudiTable): string[] {
 }
 
 export function partitionFields(table: HudiTable, fields: Field[], mirror?: IcebergTable): Field[] {
-  const byName = new Map(fields.map((field) => [field.name, field]));
+  const byName = new Map(
+    fields.filter((field) => typeof field.type === 'string').map((field) => [field.name, field]),
+  );
   const candidates = identityNames(table).flatMap((name) => byName.get(name) ?? []);
   if (!mirror) {
     return candidates;

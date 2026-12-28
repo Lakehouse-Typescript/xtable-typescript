@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import type { IcebergTable } from 'iceberg-typescript/table';
 import { sameFields } from './delta-to-iceberg/schema.js';
 import { XTableError } from './errors.js';
-import { openHudi, hudiFields, hudiFiles } from './hudi-files.js';
+import { openHudi, hudiFiles } from './hudi-files.js';
+import { planHudiSchema } from './hudi-schema.js';
 import { partitionMarker } from './hudi-partitions.js';
 import { icebergPreviewState, type IcebergPreviewState } from './iceberg-preview.js';
 import { icebergFolder, icebergStore, type ChangeWork } from './iceberg-store.js';
@@ -176,12 +177,13 @@ export async function syncHudiToIceberg(
       await checkLocalTarget(directory, target, mirror);
     }
     const { properties, ...placement } = store.placement(id);
-    const fields = hudiFields(table, mirror);
+    const schema = planHudiSchema(table, mirror);
+    const { fields } = schema;
     const schemaChanged = !!mirror && !sameFields(mirror.schema.fields, fields);
     const { files, mapping, live, partitionSpec, partitionBy, warnings } = await hudiFiles(
       table,
       directory,
-      fields,
+      schema,
       mirror,
       concurrency,
       signal,

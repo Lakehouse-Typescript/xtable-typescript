@@ -14,6 +14,8 @@ export abstract class ColumnCheck {
   constructor(
     readonly footer: ParquetFooter,
     readonly path: string,
+    /** Self-contained files also have to respect required fields and store these additional IDs. */
+    private readonly stored?: ReadonlySet<number>,
   ) {}
 
   /** Finds the column of a field among the columns of its parent. */
@@ -27,6 +29,12 @@ export abstract class ColumnCheck {
     for (const field of fields) {
       const path = [...parent, field.name];
       const node = this.find(field, columns, path);
+      if (this.stored && (field.required || this.stored.has(field.id)) && !node) {
+        throw this.problem(path, 'the file must include this column');
+      }
+      if (this.stored && field.required && node?.repetition === 'optional') {
+        throw this.problem(path, 'the file allows nulls in a required field');
+      }
       if (node) {
         this.#column(field.type, node, path);
         if (field.type === 'double' && node.type === 'FLOAT') {
@@ -83,7 +91,7 @@ export abstract class ColumnCheck {
       throw this.problem(path, `the file stores ${describe(node)}, expected a list`);
     }
     const element = listElement(node, repeated);
-    this.#nested(type['element-id'], element, [...path, 'element']);
+    this.#nested(type['element-id'], type['element-required'], element, [...path, 'element']);
     this.#value(type.element, element, [...path, 'element']);
   }
 
@@ -97,14 +105,17 @@ export abstract class ColumnCheck {
     if (node.annotation?.kind !== 'map' || entries?.repetition !== 'repeated' || !key || !value) {
       throw this.problem(path, `the file stores ${describe(node)}, expected a map`);
     }
-    this.#nested(type['key-id'], key, [...path, 'key']);
-    this.#nested(type['value-id'], value, [...path, 'value']);
+    this.#nested(type['key-id'], true, key, [...path, 'key']);
+    this.#nested(type['value-id'], type['value-required'], value, [...path, 'value']);
     this.#value(type.key, key, [...path, 'key']);
     this.#value(type.value, value, [...path, 'value']);
   }
 
   /** Iceberg readers drop a list or map whose entries have no ID in a file that has IDs. */
-  #nested(id: number, node: ParquetNode, path: readonly string[]): void {
+  #nested(id: number, required: boolean, node: ParquetNode, path: readonly string[]): void {
+    if (this.stored && required && node.repetition === 'optional') {
+      throw this.problem(path, 'the file allows nulls in a required entry');
+    }
     if (this.footer.hasIds && node.id !== id) {
       throw this.problem(path, `the file has field ID ${node.id ?? 'none'}, expected ${id}`);
     }

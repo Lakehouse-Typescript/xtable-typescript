@@ -110,6 +110,50 @@ async function fromHudi(path) {
   );
 }
 
+async function nestedHudi(path) {
+  const schema = s.struct({
+    id: s.long(),
+    part: s.string(),
+    customer: s.struct({ name: s.string(), tags: s.array(s.string().nullable()) }),
+    counts: s.map(s.integer().nullable()),
+  });
+  const table = await createTable(path, schema, {
+    type: 'copy-on-write',
+    recordKey: 'id',
+    partitionBy: 'part',
+  });
+  const row = { id: 9007199254740993n, part: 'p1', customer: { name: 'Ada', tags: ['new', null] } };
+  const first = await table.append([{ ...row, counts: { a: 1, b: null } }]);
+  const args = ['hudi-to-iceberg', path];
+  const original = {
+    ...row,
+    counts: [
+      ['a', 1],
+      ['b', null],
+    ],
+  };
+  assert.equal(sync(args).status, 'created');
+  check('iceberg', path, 1, [original], 2);
+  const evolved = await first.addColumns({ 'customer.city': s.string().nullable() });
+  const next = { id: row.id + 1n, part: 'p2', customer: { name: 'Sam', tags: [], city: 'Berlin' } };
+  await evolved.append([{ ...next, counts: {} }]);
+  sync(args, 'iceberg');
+  check('iceberg', path, 1, [original], 2);
+  assert.equal(sync(args).schemaChanged, true);
+  check(
+    'iceberg',
+    path,
+    2,
+    [
+      { ...original, customer: { ...row.customer, city: null } },
+      { ...next, counts: [] },
+    ],
+    2,
+  );
+  assert.equal(sync(args).status, 'up-to-date');
+  console.log('PyIceberg verified nested Hudi values and nullable evolution across an interrupted sync');
+}
+
 const root = await mkdtemp(join(tmpdir(), 'xtable-interop-'));
 try {
   for (const version of [2, 3]) {
@@ -117,6 +161,7 @@ try {
   }
   await fromIceberg(join(root, 'iceberg'));
   await fromHudi(join(root, 'hudi'));
+  await nestedHudi(join(root, 'nested'));
 } finally {
   await rm(root, { recursive: true, force: true });
 }

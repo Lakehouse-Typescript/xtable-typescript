@@ -10,8 +10,9 @@ export function checkReadable(
   path: string,
   schema: Pick<SchemaPlan, 'fields' | 'storageNames' | 'match'>,
   columns = new ColumnIndex(footer.columns),
+  stored?: ReadonlySet<number>,
 ): ColumnCheck {
-  const check = new DeltaColumnCheck(footer, path, schema);
+  const check = new DeltaColumnCheck(footer, path, schema, stored);
   check.struct(schema.fields, columns, []);
   return check;
 }
@@ -21,8 +22,9 @@ class DeltaColumnCheck extends ColumnCheck {
     footer: ParquetFooter,
     path: string,
     readonly schema: Pick<SchemaPlan, 'storageNames' | 'match'>,
+    stored?: ReadonlySet<number>,
   ) {
-    super(footer, path);
+    super(footer, path, stored);
   }
 
   protected override find(

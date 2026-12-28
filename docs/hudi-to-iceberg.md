@@ -85,9 +85,32 @@ and Hudi instant together.
 
 ## Choose a source
 
-Use a Copy-on-Write table with self-contained Parquet files. The supported
-columns are booleans, ints, longs, floats, doubles, strings, binary, dates,
-timestamps and decimals with precision up to 38.
+Use a Copy-on-Write table with self-contained Parquet files. Combine structs,
+arrays and string-keyed maps with booleans, ints, longs, floats, doubles,
+strings, binary, dates, timestamps and decimals with precision up to 38.
+The mirror preserves null collections, empty collections and nullable
+elements and values separately. For arrays containing arrays or maps, use an
+Iceberg build with recursive Parquet name mapping for both the sync and
+subsequent reads.
+
+For example, keep each customer's name, tags and settings together.
+
+```js
+const schema = s.struct({
+  id: s.string(),
+  customer: s.struct({
+    name: s.string(),
+    tags: s.array(s.string().nullable()),
+    settings: s.map(s.string().nullable()),
+  }).nullable(),
+});
+```
+
+Iceberg assigns distinct IDs to the fields of each struct and to each list
+element, map key and map value. To add a city to this schema, call
+`await customers.addColumns({ 'customer.city': s.string().nullable() })`
+on the current Hudi table, then sync again. Existing names, tags and settings
+keep their IDs. Earlier customer records read with a null city.
 
 ## Preserve identity partitions
 
@@ -124,8 +147,8 @@ intact and directs you to create a new target.
 
 ## Add nullable columns
 
-Extend the example above before opening the mirror. Add a nullable top-level
-column to Hudi and sync to the same mirror. Existing
+Extend the example above before opening the mirror. Add a nullable column at the top level
+or inside a struct in Hudi and sync to the same mirror. Existing
 columns keep their Iceberg IDs, including when a new field appears between
 them. Earlier files read as null for the new field. The sync publishes the
 schema, file changes and sync markers in one Iceberg commit.
@@ -139,7 +162,15 @@ await syncHudiToIceberg(path);
 ```
 
 Use a fresh target for renames, drops, changes to an existing column or a
-new required field.
+new required field. For a rename or a reused name, first rewrite the affected
+Hudi files with the current schema. XTable checks the column IDs in completed
+Hudi schema history during preview and publication. This keeps each name
+linked to the same column across every file in the mirror.
+
+When copying an evolved Hudi table, include `.hoodie/.schema` alongside
+the timeline. If a commit records newer column IDs than the available
+history, restore the history or rewrite the affected files with the
+current schema and start a fresh mirror.
 
 ## Retain the data files
 
