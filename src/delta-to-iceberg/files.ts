@@ -18,6 +18,8 @@ import { readDeletedRows, vectorKey } from './vectors.js';
 export interface SourceFile {
   readonly location: string;
   readonly add: AddFile;
+  /** Typed values in source partition order, shared by preview, data and deletes. */
+  readonly partition: readonly unknown[];
 }
 
 export interface FilePlan {
@@ -43,19 +45,37 @@ export async function planFiles(
   delta: DeltaTable,
   table: IcebergTable | undefined,
   repartitioned: boolean,
+  { partitionFields }: SchemaPlan,
 ): Promise<FilePlan> {
   const tasks = (await table?.planFiles()) ?? [];
   const live = new Map(tasks.map((task) => [task.file.path, task]));
   const added: SourceFile[] = [];
   const kept: KeptFile[] = [];
+  const spec = table?.spec().fields;
+  const unpartitioned: readonly unknown[] = [];
   for (const add of delta.files()) {
     const location = source.fileLocation(add.path);
     const task = live.get(location);
-    if (task && !repartitioned && task.file.fileSize === BigInt(add.size)) {
-      kept.push({ location, add, task });
+    const partition = partitionFields.length
+      ? partitionFields.map(({ type, storageName, name }) =>
+          partitionValue(type, add.partitionValues[storageName], name),
+        )
+      : unpartitioned;
+    // Delta can replace an add action while keeping its Parquet object. Its
+    // partition is part of the logical file and applies to delete files too.
+    if (
+      task &&
+      !repartitioned &&
+      task.file.fileSize === BigInt(add.size) &&
+      partition.every((value, i) => {
+        const field = spec?.[i];
+        return field && Object.is(value, task.file.partition[field.name]);
+      })
+    ) {
+      kept.push({ location, add, partition, task });
       live.delete(location);
     } else {
-      added.push({ location, add });
+      added.push({ location, add, partition });
     }
   }
   return { added, removed: [...live.values()], kept };
@@ -110,13 +130,10 @@ export type SpecFields = ReadonlyMap<number, string>;
 export function filePartition(
   { partitionFields }: SchemaPlan,
   specFields: SpecFields,
-  { partitionValues }: AddFile,
+  { partition }: SourceFile,
 ): Record<string, unknown> {
   return Object.fromEntries(
-    partitionFields.map(({ id, name, type, storageName }) => [
-      specFields.get(id) ?? name,
-      partitionValue(type, partitionValues[storageName], name),
-    ]),
+    partitionFields.map(({ id, name }, i) => [specFields.get(id) ?? name, partition[i]]),
   );
 }
 

@@ -49,13 +49,14 @@ export function parseTimestampMicros(text: string): ParsedTimestamp | undefined 
     return;
   }
   const [hour, minute, second] = [Number(match[2] ?? 0), Number(match[3] ?? 0), Number(match[4] ?? 0)];
-  if (hour > 23 || minute > 59 || second > 59) {
+  const offset = offsetMinutes(match[6]);
+  if (hour > 23 || minute > 59 || second > 59 || offset === undefined) {
     return;
   }
   const fraction = match[5] ?? '';
   const micros =
     BigInt(days) * microsPerDay +
-    BigInt(hour * 3600 + minute * 60 + second - offsetMinutes(match[6]) * 60) * microsPerSecond +
+    BigInt(hour * 3600 + minute * 60 + second - offset * 60) * microsPerSecond +
     BigInt(fraction.slice(0, 6).padEnd(6, '0'));
   return { micros, digits: fraction.length };
 }
@@ -65,11 +66,16 @@ export function isLocalTime(text: string | null | undefined): boolean {
   return text !== null && text !== undefined && text !== '' && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text);
 }
 
-function offsetMinutes(zone: string | undefined): number {
+function offsetMinutes(zone: string | undefined): number | undefined {
   if (zone === undefined || zone.toUpperCase() === 'Z') {
     return 0;
   }
-  const minutes = Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2));
+  const remainder = Number(zone.slice(-2));
+  const minutes = Number(zone.slice(1, 3)) * 60 + remainder;
+  // Spark's java.time.ZoneOffset accepts offsets through ±18:00.
+  if (remainder > 59 || minutes > 18 * 60) {
+    return;
+  }
   return zone.startsWith('-') ? -minutes : minutes;
 }
 
@@ -169,8 +175,10 @@ function parsePartitionText(type: string, text: string): unknown {
   switch (type) {
     case 'string':
       return text;
-    case 'boolean':
-      return { true: true, false: false }[text.toLowerCase()];
+    case 'boolean': {
+      const value = text.toLowerCase();
+      return value === 'true' || value === 'false' ? value === 'true' : undefined;
+    }
     case 'int':
       return parseInteger(text);
     case 'long':

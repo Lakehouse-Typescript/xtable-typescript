@@ -243,6 +243,7 @@ class DeltaToIcebergSync {
       delta,
       this.settings.rebuild ? undefined : table,
       repartitioned,
+      schema,
     );
     const synced = () =>
       state?.rewritten ? Promise.resolve(undefined) : versionIfPresent(delta, state?.sourceVersion);
@@ -381,11 +382,11 @@ class DeltaToIcebergSync {
       spec.fields.flatMap(({ 'source-id': id, name }) => (id === undefined ? [] : [[id, name] as const])),
     );
     const addDeleteFiles = await writeDeletes(
-      deletes.replaced.map(({ location, add, rows }) => ({
-        path: location,
-        partition: filePartition(schema, specFields, add),
+      deletes.replaced.map((file) => ({
+        path: file.location,
+        partition: filePartition(schema, specFields, file),
         specId,
-        rows,
+        rows: file.rows,
       })),
       { ...this.settings, io: this.store.io, folder: dataFolder(table), formatVersion },
     );
@@ -402,7 +403,7 @@ class DeltaToIcebergSync {
       change,
       {
         addDataFiles: added.map((file) =>
-          describeFile(file, filePartition(schema, specFields, file.add), specId),
+          describeFile(file, filePartition(schema, specFields, file), specId),
         ),
         addDeleteFiles,
         ...last,

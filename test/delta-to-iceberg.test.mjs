@@ -479,6 +479,60 @@ async function editCommit(folder, version, edit) {
   await writeFile(file, `${actions.map((action) => JSON.stringify(edit(action))).join('\n')}\n`);
 }
 
+test('previews and writes validate the same typed partition values before creating the mirror', async (context) => {
+  for (const [type, value, invalid] of [
+    ['integer', 1980, '2025b'],
+    ['timestamp', new Date('2024-01-02T03:04:05Z'), '2024-01-02T03:04:05+99:99'],
+    ['boolean', true, 'constructor'],
+  ]) {
+    const folder = await temporaryFolder(context);
+    const table = await createTable(folder, deltaSchema({ id: 'long', part: type }), {
+      partitionBy: ['part'],
+    });
+    await table.append([{ id: 1n, part: value }]);
+    await editCommit(folder, 1, (action) =>
+      action.add ? { add: { ...action.add, partitionValues: { part: invalid } } } : action,
+    );
+    for (const dryRun of [true, false]) {
+      await assert.rejects(
+        syncDeltaToIceberg(folder, { dryRun }),
+        rejectsWith('CORRUPT_DATA', /column part/),
+      );
+      assert.deepEqual(await filesBelow(folder, /_iceberg/), []);
+    }
+  }
+});
+
+test('validates reused paths and follows corrected partitions without rewriting the data', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await createTable(folder, deltaSchema({ id: 'long', part: 'integer' }), {
+    partitionBy: ['part'],
+    deletionVectors: true,
+  });
+  const source = await table.append([
+    { id: 1n, part: 1 },
+    { id: 2n, part: 1 },
+  ]);
+  const original = await syncDeltaToIceberg(folder);
+  await source.delete({ where: (row) => row.id === 1n });
+  const replace = (part) =>
+    editCommit(folder, 2, (action) =>
+      action.add ? { add: { ...action.add, partitionValues: { part } } } : action,
+    );
+  await replace('1x');
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncDeltaToIceberg(folder, { dryRun }), rejectsWith('CORRUPT_DATA', /column part/));
+    assert.equal((await LocalTable.open(mirror(folder))).metadataLocation, original.metadataLocation);
+  }
+  await replace('2');
+  const preview = await syncDeltaToIceberg(folder, { dryRun: true });
+  assert.deepEqual([preview.filesAdded, preview.filesRemoved], [1, 1]);
+  const updated = await syncDeltaToIceberg(folder);
+  assert.deepEqual([updated.filesAdded, updated.filesRemoved], [1, 1]);
+  const target = await LocalTable.open(mirror(folder));
+  assert.deepEqual(await Array.fromAsync(target.scan()), [{ id: 2n, part: 2 }]);
+});
+
 test('warns about partition times without a time zone', async (context) => {
   const folder = await temporaryFolder(context);
   const table = await createTable(folder, deltaSchema({ id: 'long', time: 'timestamp' }), {

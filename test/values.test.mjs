@@ -48,6 +48,8 @@ test('reads and writes times', () => {
     '2024-01-02T03:04:05.123456789Z': second + 123_456n,
     '2024-01-02T05:34:05+02:30': second,
     '2024-01-01T22:04:05-0500': second,
+    '2024-01-02T21:04:05+18:00': second,
+    '2024-01-01T09:04:05-1800': second,
     '1969-12-31 23:59:59.999999': -1n,
   };
   for (const [text, micros] of Object.entries(times)) {
@@ -57,6 +59,9 @@ test('reads and writes times', () => {
     assert.equal(parseTimestampMicros(text), undefined, text);
   }
   assert.equal(formatTimestampMicros(-1n), '1969-12-31T23:59:59.999999');
+  for (const zone of ['+99:99', '-00:60', '+0068', '+18:01', '-1900']) {
+    assert.equal(parseTimestampMicros('2024-01-02T03:04:05' + zone), undefined, zone);
+  }
   assert.equal(formatTimestampMicros(second, ' '), '2024-01-02 03:04:05.000000');
   assert.deepEqual(
     ['2024-01-02 03:04:05', '2024-01-02T03:04:05Z', '2024-01-02 03:04:05+01:00', null, ''].map(isLocalTime),
