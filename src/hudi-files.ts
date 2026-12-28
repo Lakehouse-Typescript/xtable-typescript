@@ -2,6 +2,8 @@ import { open, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { HudiTable, HudiType } from 'hudi-typescript';
 import type { Field, Primitive } from 'iceberg-typescript/metadata';
+import type { IcebergTable } from 'iceberg-typescript/table';
+import { sameFields } from './delta-to-iceberg/schema.js';
 import { mapConcurrent } from './concurrency.js';
 import { XTableError } from './errors.js';
 import { localLocation, pathWithin } from './locations.js';
@@ -76,13 +78,28 @@ function primitive(type: HudiType): Primitive {
   }
 }
 
-export function hudiFields(table: HudiTable): Field[] {
-  return table.schema.fields.map(({ name, type, nullable }, i) => ({
+export function hudiFields(table: HudiTable, mirror?: IcebergTable): Field[] {
+  const previous = mirror?.schema.fields ?? [];
+  const ids = new Map(previous.map(({ name, id }) => [name, id]));
+  let lastId = mirror?.metadata['last-column-id'] ?? 0;
+  // Hudi can insert a column between existing fields. Its position is independent of its Iceberg ID.
+  const fields = table.schema.fields.map(({ name, type, nullable }) => ({
     name,
-    id: i + 1,
+    id: ids.get(name) ?? ++lastId,
     type: primitive(type),
     required: !nullable,
   }));
+  if (mirror) {
+    const retained = fields.filter((field) => ids.has(field.name));
+    const addsRequired = fields.some((field) => !ids.has(field.name) && field.required);
+    if (addsRequired || !sameFields(previous, retained)) {
+      throw new XTableError(
+        'UNSUPPORTED_FEATURE',
+        'An existing mirror accepts nullable Hudi additions. Choose a new mirror for other schema changes.',
+      );
+    }
+  }
+  return fields;
 }
 
 interface BaseFile {
@@ -172,6 +189,10 @@ export async function hudiFiles(
       const columns = new ColumnIndex(footer.columns);
       for (const field of fields) {
         const node = columns.byName(field.name);
+        // Older files can omit an added nullable field. Partitions must stay self-contained.
+        if (!node && !field.required && !table.partitionBy.includes(field.name)) {
+          continue;
+        }
         if (!node || (field.required && node.repetition !== 'required')) {
           throw new XTableError(
             'UNREADABLE_FILE',

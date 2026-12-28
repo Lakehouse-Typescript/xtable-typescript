@@ -199,3 +199,58 @@ test('Hudi preserves decimals, binary data, large integers and timestamp precisi
   const mirror = await LocalTable.open(join(path, '_iceberg'));
   assert.deepEqual(await Array.fromAsync(mirror.scan()), [{ ...row, day: Date.UTC(2024, 1, 29) / 86400000 }]);
 });
+
+test('nullable additions retain field IDs, old files, and the existing mirror', async (t) => {
+  const { path, table, target } = await source(t);
+  const first = await table.append(rows);
+  const created = await syncHudiToIceberg(path);
+  const old = await LocalTable.open(target);
+  const evolved = await first.addColumns({ memo: s.string().nullable() }, { position: { after: 'id' } });
+  const plan = await syncHudiToIceberg(path, { dryRun: true });
+  assert.equal(plan.schemaChanged, true);
+  assert.equal(plan.status, 'updated');
+  assert.equal((await LocalTable.open(target)).metadataLocation, created.metadataLocation);
+  const schemaOnly = await syncHudiToIceberg(path);
+  assert.equal(schemaOnly.schemaChanged, true);
+  assert.equal(schemaOnly.snapshotId, created.snapshotId);
+  const current = await LocalTable.open(target);
+  assert.equal(current.metadataVersion, old.metadataVersion + 1);
+  assert.deepEqual(
+    current.schema.fields.map((f) => [f.name, f.id]),
+    [
+      ['id', 1],
+      ['memo', 4],
+      ['region', 2],
+      ['amount', 3],
+    ],
+  );
+  assert.deepEqual(
+    await read(target),
+    rows.map((row) => ({ ...row, memo: null })),
+  );
+  const next = await evolved.addColumns({ qty: s.integer().nullable() });
+  const added = { id: 9n, region: 'South', amount: 4, memo: 'packed', qty: 2 };
+  await next.append([added]);
+  const result = await syncHudiToIceberg(path);
+  assert.equal(result.schemaChanged, true);
+  assert.equal(result.filesAdded, 1);
+  assert.equal((await LocalTable.open(target)).metadataVersion, current.metadataVersion + 1);
+  const expected = rows.map((row) => ({ ...row, memo: null, qty: null }));
+  assert.deepEqual(await read(target), [expected[0], added, expected[1]]);
+  const again = await syncHudiToIceberg(path);
+  assert.equal(again.schemaChanged, false);
+  assert.equal(again.status, 'up-to-date');
+  assert.equal(again.metadataLocation, result.metadataLocation);
+});
+
+test('Hudi renames leave the existing mirror intact', async (t) => {
+  const { path, table, target } = await source(t);
+  const first = await table.append(rows);
+  const created = await syncHudiToIceberg(path);
+  await first.renameColumn('amount', 'total');
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncHudiToIceberg(path, { dryRun }), { code: 'UNSUPPORTED_FEATURE' });
+  }
+  assert.equal((await LocalTable.open(target)).metadataLocation, created.metadataLocation);
+  assert.deepEqual(await read(target), rows);
+});

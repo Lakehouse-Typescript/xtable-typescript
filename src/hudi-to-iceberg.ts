@@ -31,6 +31,7 @@ export type HudiToIcebergResult = HudiToIcebergDetails & { readonly dryRun: fals
 const sourceId = 'xtable.source.id';
 const version = 'xtable.source.version';
 const snapshot = 'xtable.target.snapshot-id';
+const schemaId = 'xtable.target.schema-id';
 
 function snapshotId(table: IcebergTable<string | undefined>) {
   return String(table.currentSnapshot()?.['snapshot-id'] ?? '');
@@ -43,6 +44,7 @@ function assertMirror(table: IcebergTable, source: string, instant: string) {
   }
   if (
     (props[snapshot] ?? '') !== snapshotId(table) ||
+    (props[schemaId] ?? '0') !== String(table.schema['schema-id']) ||
     table.spec().fields.length ||
     table.spec()['spec-id'] !== 0 ||
     props['gc.enabled'] !== 'false'
@@ -102,17 +104,12 @@ export async function syncHudiToIceberg(
       );
     }
     let mirror = await store.load(signal);
-    const fields = hudiFields(table);
     if (mirror) {
       assertMirror(mirror, id, instant);
       await checkMirrorLocation(mirror, target, resolved);
-      if (!sameFields(mirror.schema.fields, fields)) {
-        throw new XTableError(
-          'UNSUPPORTED_FEATURE',
-          'The Hudi schema changed. Choose a new mirror directory',
-        );
-      }
     }
+    const fields = hudiFields(table, mirror);
+    const schemaChanged = !!mirror && !sameFields(mirror.schema.fields, fields);
     const { files, mapping } = await hudiFiles(table, directory, fields, concurrency, signal);
     const live = new Map(((await mirror?.planFiles()) ?? []).map(({ file }) => [file.path, file]));
     const added = files.filter((file) => {
@@ -129,6 +126,7 @@ export async function syncHudiToIceberg(
     const removed = [...live.keys()];
     const props = mirror?.properties();
     const changed =
+      schemaChanged ||
       added.length > 0 ||
       removed.length > 0 ||
       props?.[version] !== instant ||
@@ -140,6 +138,9 @@ export async function syncHudiToIceberg(
     if (!dryRun && status !== 'up-to-date') {
       signal?.throwIfAborted();
       const work: ChangeWork = async (change) => {
+        if (schemaChanged) {
+          await change.updateSchema({ type: 'struct', 'schema-id': 0, fields });
+        }
         if (added.length || removed.length) {
           await change.rowDelta(
             { addDataFiles: added, removeDataFiles: removed },
@@ -154,6 +155,7 @@ export async function syncHudiToIceberg(
         await change.updateProperties({
           [version]: instant,
           [snapshot]: snapshotId(change.table),
+          [schemaId]: String(change.table.schema['schema-id']),
           [nameMappingProperty]: mapping,
         });
       };
@@ -185,7 +187,7 @@ export async function syncHudiToIceberg(
       filesAdded: added.length,
       filesRemoved: removed.length,
       deletesUpdated: 0,
-      schemaChanged: false,
+      schemaChanged,
       warnings: [],
     };
   });

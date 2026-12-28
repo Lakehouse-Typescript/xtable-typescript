@@ -87,13 +87,21 @@ async function fromHudi(path) {
   assert.equal(sync(args).status, 'created');
   const updated = { ...initial[0], text: 'updated' };
   table = await table.upsert([updated]);
-  await table.delete({ where: 'id = 2' });
+  table = await table.delete({ where: 'id = 2' });
   sync(args, 'iceberg');
   check('iceberg', path, 1, initial, 2);
   assert.equal(sync(args).status, 'updated');
   assert.equal(sync(args).status, 'up-to-date');
   check('iceberg', path, 2, [updated, initial[2]], 2);
-  console.log('PyIceberg verified Hudi creation, upsert and delete across interruptions');
+  table = await table.addColumns({ quantity: s.integer().nullable() }, { position: { after: 'id' } });
+  await table.append([extra]);
+  assert.equal(sync([...args, '--dry-run']).schemaChanged, true);
+  sync(args, 'iceberg');
+  check('iceberg', path, 2, [updated, initial[2]], 2);
+  assert.equal(sync(args).schemaChanged, true);
+  assert.equal(sync(args).status, 'up-to-date');
+  check('iceberg', path, 3, [{ ...updated, quantity: null }, retained[1], extra], 2);
+  console.log('PyIceberg verified Hudi upserts, deletes and nullable additions across interruptions');
 }
 
 const root = await mkdtemp(join(tmpdir(), 'xtable-interop-'));

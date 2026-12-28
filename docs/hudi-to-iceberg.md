@@ -29,7 +29,7 @@ try {
   });
   const first = await orders.upsert([{ id: 'A', amount: 12 }]);
   console.log((await syncHudiToIceberg(path)).status);
-  await first.upsert([{ id: 'A', amount: 15 }]);
+  const latest = await first.upsert([{ id: 'A', amount: 15 }]);
   console.log((await syncHudiToIceberg(path)).status);
   console.log((await syncHudiToIceberg(path)).status);
   const mirror = await LocalTable.open(join(path, '_iceberg'));
@@ -51,13 +51,34 @@ an interruption, repeat the sync to pick up the latest completed Hudi write.
 When moving a mirror, choose an empty target so the metadata points to the
 new directory.
 
-## Choose a source and retain its files
+## Choose a source
 
-Use a local Copy-on-Write table with a stable schema and self-contained
+Use a local Copy-on-Write table with self-contained
 Parquet files. The mirror is unpartitioned. Partition values are read from
 columns stored in the files. The supported columns are booleans, ints,
 longs, floats, doubles, strings, binary, dates, timestamps and decimals
-with precision up to 38. Choose a fresh target after a schema change.
+with precision up to 38.
+
+## Add nullable columns
+
+Extend the example above before opening the mirror. Add a nullable top-level
+column to Hudi and sync to the same mirror. Existing
+columns keep their Iceberg IDs, including when a new field appears between
+them. Earlier files read as null for the new field. The sync publishes the
+schema, file changes and sync markers in one Iceberg commit.
+
+```js
+const expanded = await latest.addColumns({ quantity: s.integer().nullable() });
+await expanded.append([{ id: 'B', amount: 7, quantity: 3 }]);
+const preview = await syncHudiToIceberg(path, { dryRun: true });
+console.log(preview.schemaChanged); // true
+await syncHudiToIceberg(path);
+```
+
+Use a fresh target for renames, drops, changes to an existing column or a
+new required field.
+
+## Retain the data files
 
 XTable uses Hudi's `planBaseFiles()` when available. With Hudi 0.1.0 it
 reads the file name and partition metadata columns and checks row counts
