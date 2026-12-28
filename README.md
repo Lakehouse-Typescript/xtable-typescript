@@ -2,11 +2,13 @@
 
 Share Parquet files across table formats by writing a second set of metadata. Sync Delta Lake or Apache Hudi Copy-on-Write tables to Apache Iceberg, or create a Delta Lake mirror of an Iceberg table.
 
+Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+
 [![CI](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml)
 
-Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+<a id="install-and-start"></a>
 
-## Install and start
+## Quick start
 
 Install XTable with the Delta writer and Iceberg reader for this local example.
 

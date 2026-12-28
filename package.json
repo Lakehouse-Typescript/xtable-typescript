@@ -7,7 +7,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/xtable-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/xtable-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/xtable-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/xtable-typescript/issues"
   },
@@ -50,6 +50,7 @@
     "dist/",
     "docs/",
     "README.md",
+    "FEATURES.md",
     "LICENSE"
   ],
   "scripts": {
