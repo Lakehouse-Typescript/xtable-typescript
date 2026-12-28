@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { openTable } from 'delta-typescript';
+import { createTable, s } from 'hudi-typescript';
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import { RestCatalog } from 'iceberg-typescript/rest';
 import { createIcebergRestHandler } from 'iceberg-typescript/server';
 import { localFileIO } from 'iceberg-typescript/storage';
 import { IcebergTable } from 'iceberg-typescript/table';
-import { syncDeltaToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
+import { syncDeltaToIceberg, syncHudiToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
 import {
   deltaSchema,
   icebergColumns,
@@ -302,4 +303,95 @@ test('the command works with a REST catalog', async (context) => {
   assert.match(missing.error, /^TABLE_NOT_FOUND: No Iceberg table/);
   const unnamed = await runCli(['delta-to-iceberg', folder, '--rest', url]);
   assert.match(unnamed.error, /^INVALID_ARGUMENT: Name the Iceberg table/);
+});
+
+test('SQL and REST catalogs publish Hudi snapshots and resolve competing refreshes', async (t) => {
+  const root = await temporaryFolder(t);
+  const catalogs = await startCatalogs(t, root);
+  for (const name of ['sql', 'rest']) {
+    const catalog = catalogs[name];
+    const table = { namespace: ['sales'], name: 'hudi_' + name };
+    const folder = join(root, 'sales', table.name);
+    const target = { catalog, table };
+    const source = await createTable(folder, s.struct({ id: s.string(), amount: s.integer() }), {
+      type: 'copy-on-write',
+      recordKey: 'id',
+    });
+    const first = await source.upsert([
+      { id: 'a', amount: 1 },
+      { id: 'b', amount: 3 },
+    ]);
+    const plan = await syncHudiToIceberg(folder, { target, dryRun: true });
+    assert.equal(plan.targetState, 'missing');
+    await assert.rejects(access(join(folder, '_iceberg')), { code: 'ENOENT' });
+    const created = await syncHudiToIceberg(folder, { target });
+    const mirror = await catalog.loadTable(table);
+    assert.equal(mirror.metadata.location, pathToFileURL(folder).href);
+    assert.ok(created.metadataLocation.includes('/_iceberg/metadata/'));
+    assert.equal(mirror.properties()['xtable.source.version'], first.instant);
+    assert.equal(mirror.properties()['gc.enabled'], 'false');
+    assert.deepEqual(await rowsOf(mirror), await rowsOf(first));
+    const updated = await first.upsert([{ id: 'a', amount: 8 }]);
+    const latest = await updated.delete({ where: "id = 'b'" });
+    const attempts = await Promise.all([
+      syncHudiToIceberg(folder, { target }),
+      syncHudiToIceberg(folder, { target }),
+    ]);
+    assert.deepEqual(attempts.map((r) => r.status).sort(), ['up-to-date', 'updated']);
+    const current = await catalog.loadTable(table);
+    assert.deepEqual(await rowsOf(current), await rowsOf(latest));
+    assert.equal(current.properties()['xtable.source.version'], latest.instant);
+    assert.equal((await syncHudiToIceberg(folder, { target })).metadataLocation, current.metadataLocation);
+    const other = join(root, 'sales', 'another_' + name);
+    await createTable(other, s.struct({ id: s.string() }), { type: 'copy-on-write', recordKey: 'id' });
+    await assert.rejects(syncHudiToIceberg(other, { target }), { code: 'TARGET_MISMATCH' });
+    assert.equal((await catalog.loadTable(table)).metadataLocation, current.metadataLocation);
+  }
+});
+
+test('a Hudi mirror can use a separate catalog location and protects the source timeline', async (t) => {
+  const root = await temporaryFolder(t);
+  const { sql: catalog } = await startCatalogs(t, root);
+  const table = { namespace: ['sales'], name: 'mirror' };
+  const folder = join(root, 'sales', 'source');
+  const source = await createTable(folder, s.struct({ id: s.string() }), {
+    type: 'copy-on-write',
+    recordKey: 'id',
+  });
+  for (const unsafe of [folder, join(folder, '.hoodie'), join(folder, 'data'), join(folder, '..')]) {
+    await assert.rejects(
+      syncHudiToIceberg(folder, { target: { catalog, table, location: pathToFileURL(unsafe).href } }),
+      { code: 'INVALID_ARGUMENT' },
+    );
+  }
+  const location = pathToFileURL(join(root, 'sales', table.name)).href;
+  const result = await syncHudiToIceberg(folder, { target: { catalog, table, location } });
+  assert.ok(result.metadataLocation.startsWith(location + '/metadata/'));
+  assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(source));
+  await source.append([{ id: 'one' }]);
+  // This catalog scopes data access to its table location.
+  await assert.rejects(syncHudiToIceberg(folder, { target: { catalog, table, location } }), {
+    icebergCode: 'INVALID_METADATA',
+  });
+  assert.equal((await catalog.loadTable(table)).metadataLocation, result.metadataLocation);
+});
+
+test('the Hudi CLI previews and publishes a named REST table', async (t) => {
+  const root = await temporaryFolder(t);
+  const { rest, url } = await startCatalogs(t, root);
+  const folder = join(root, 'sales', 'shipments');
+  const hudi = await createTable(folder, s.struct({ id: s.string() }), {
+    type: 'copy-on-write',
+    recordKey: 'id',
+  });
+  const source = await hudi.append([{ id: 'a' }]);
+  const args = ['hudi-to-iceberg', folder, '--rest', url, '--target', 'sales.shipments', '--json'];
+  const preview = await runCli([...args, '--dry-run']);
+  assert.equal(preview.code, 0, preview.error);
+  assert.equal(JSON.parse(preview.out).targetState, 'missing');
+  const result = await runCli(args);
+  assert.equal(result.code, 0, result.error);
+  assert.equal(JSON.parse(result.out).sourceInstant, source.instant);
+  const mirror = await rest.loadTable({ namespace: ['sales'], name: 'shipments' });
+  assert.deepEqual(await rowsOf(mirror), await rowsOf(source));
 });

@@ -41,7 +41,7 @@ Expect `created`, `42n` and `up-to-date`. The first sync writes Iceberg metadata
 
 ## Sync an existing table
 
-Choose a direction and run the [CLI](docs/command-line.md) after each source commit. Use `--dry-run` to preview a sync. A new Hudi commit can include upserts, deletes and nullable column additions.
+Choose a direction and run the [CLI](docs/command-line.md) after each source commit. Use `--dry-run` to preview a sync. Hudi mirrors [preserve compatible identity partitions](docs/hudi-to-iceberg.md#preserve-identity-partitions) and follow upserts, deletes and nullable column additions. Use the [TypeScript API](docs/hudi-to-iceberg.md#publish-to-an-iceberg-catalog) to publish Hudi tables from a local directory or object storage to an Iceberg catalog.
 
 [Delta to Iceberg](docs/delta-to-iceberg.md) · [Hudi to Iceberg](docs/hudi-to-iceberg.md) · [Iceberg to Delta](docs/iceberg-to-delta.md) · [Catalogs and storage](docs/catalogs-and-storage.md) · [Resume a sync](docs/usage.md#resume-an-interrupted-sync)
 

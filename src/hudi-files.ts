@@ -2,18 +2,20 @@ import { open, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { HudiTable, HudiType } from 'hudi-typescript';
 import type { Field, Primitive } from 'iceberg-typescript/metadata';
-import type { IcebergTable } from 'iceberg-typescript/table';
+import type { FileScanTask, IcebergTable } from 'iceberg-typescript/table';
+import { partitionFields, partitionLayout, readPartition } from './hudi-partitions.js';
 import { sameFields } from './delta-to-iceberg/schema.js';
 import { mapConcurrent } from './concurrency.js';
 import { XTableError } from './errors.js';
-import { localLocation, pathWithin } from './locations.js';
+import type { HudiStorageReader } from './types.js';
+import { joinLocation, localLocation, pathWithin } from './locations.js';
 import { ignoreOtherColumns } from './name-mapping.js';
 import type { NameMapping } from './name-mapping.js';
 import { ColumnIndex } from './parquet/column-index.js';
-import { readFooter } from './parquet/footer.js';
+import { readFooter, type RangeReader } from './parquet/footer.js';
 import { checkReadable } from './delta-to-iceberg/readable.js';
 
-export async function openHudi(directory: string, signal: AbortSignal | undefined) {
+export async function openHudi(source: string | HudiStorageReader, signal: AbortSignal | undefined) {
   const hudi = await import('hudi-typescript').catch((cause: unknown) => {
     if (
       cause instanceof Error &&
@@ -29,9 +31,13 @@ export async function openHudi(directory: string, signal: AbortSignal | undefine
     }
     throw cause;
   });
-  const table = await hudi.openTable(directory, signal ? { signal } : {}).catch((cause: unknown) => {
+  const table = await hudi.openTable(source, signal ? { signal } : {}).catch((cause: unknown) => {
     if (hudi.getHudiErrorCode(cause) === 'TABLE_NOT_FOUND') {
-      throw new XTableError('TABLE_NOT_FOUND', 'No Hudi table at ' + directory, { cause });
+      throw new XTableError(
+        'TABLE_NOT_FOUND',
+        'No Hudi table at ' + (typeof source === 'string' ? source : source.location),
+        { cause },
+      );
     }
     throw cause;
   });
@@ -144,13 +150,61 @@ async function visibleFiles(
   return Array.from(counts, ([path, rows]) => ({ path, rows }));
 }
 
+async function inspectFile(
+  source: string | HudiStorageReader,
+  path: string,
+  keys: Field[],
+  live: ReadonlyMap<string, FileScanTask['file']>,
+  signal?: AbortSignal,
+) {
+  async function inspect(location: string, size: number, read: RangeReader) {
+    const footer = await readFooter(read, size, path);
+    const partition =
+      live.get(location)?.partition ?? (await readPartition({ size, read }, path, keys, signal));
+    return { location, size, footer, partition };
+  }
+  if (typeof source !== 'string') {
+    const stat = await source.stat(path, signal);
+    signal?.throwIfAborted();
+    if (!stat || !Number.isSafeInteger(stat.size) || stat.size < 0) {
+      throw new XTableError('UNREADABLE_FILE', 'Missing Hudi base file or invalid size: ' + path);
+    }
+    return inspect(joinLocation(source.location, path), stat.size, async (start, length) => {
+      const bytes = await source.read(path, { start, end: start + length }, signal);
+      signal?.throwIfAborted();
+      if (bytes.length !== length) {
+        throw new XTableError('UNREADABLE_FILE', 'Incomplete Hudi range read: ' + path);
+      }
+      return bytes;
+    });
+  }
+  const full = join(source, path);
+  if (pathWithin(source, full) === undefined || (await realpath(full)) !== full) {
+    throw new XTableError('UNREADABLE_FILE', 'Expected a local file inside the Hudi table: ' + path);
+  }
+  const handle = await open(full);
+  try {
+    const { size } = await handle.stat();
+    return await inspect(localLocation(full), size, async (offset, length) => {
+      signal?.throwIfAborted();
+      const { buffer, bytesRead } = await handle.read(Buffer.allocUnsafe(length), 0, length, offset);
+      return buffer.subarray(0, bytesRead);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function hudiFiles(
   table: HudiTable,
-  directory: string,
+  source: string | HudiStorageReader,
   fields: Field[],
+  mirror: IcebergTable | undefined,
   concurrency: number,
   signal: AbortSignal | undefined,
 ) {
+  const keys = partitionFields(table, fields, mirror);
+  const live = new Map(((await mirror?.planFiles()) ?? []).map(({ file }) => [file.path, file]));
   const entries = await visibleFiles(table, signal);
   const seen = new Set<string>();
   const files = await mapConcurrent(entries, concurrency, async (entry) => {
@@ -163,62 +217,53 @@ export async function hudiFiles(
     ) {
       throw new XTableError('UNREADABLE_FILE', 'Expected a table-relative Hudi Parquet path, got ' + path);
     }
-    const full = join(directory, path);
-    if (pathWithin(directory, full) === undefined || (await realpath(full)) !== full || seen.has(full)) {
-      throw new XTableError('UNREADABLE_FILE', 'Expected a unique local file inside the Hudi table: ' + path);
+    if (seen.has(path)) {
+      throw new XTableError('UNREADABLE_FILE', 'Duplicate Hudi base file: ' + path);
     }
-    seen.add(full);
-    const handle = await open(full);
-    try {
-      const { size } = await handle.stat();
-      const footer = await readFooter(
-        async (offset, length) => {
-          signal?.throwIfAborted();
-          const { buffer, bytesRead } = await handle.read(Buffer.allocUnsafe(length), 0, length, offset);
-          return buffer.subarray(0, bytesRead);
-        },
-        size,
-        path,
-      );
-      if (
-        (entry.rows !== undefined && entry.rows !== footer.rows) ||
-        (entry.size !== undefined && entry.size !== size)
-      ) {
-        throw new XTableError('UNREADABLE_FILE', 'Hudi snapshot and Parquet file disagree: ' + path);
-      }
-      const columns = new ColumnIndex(footer.columns);
-      for (const field of fields) {
-        const node = columns.byName(field.name);
-        // Older files can omit an added nullable field. Partitions must stay self-contained.
-        if (!node && !field.required && !table.partitionBy.includes(field.name)) {
-          continue;
-        }
-        if (!node || (field.required && node.repetition !== 'required')) {
-          throw new XTableError(
-            'UNREADABLE_FILE',
-            `Column '${field.name}' is missing or has incompatible nullability in ${path}`,
-          );
-        }
-      }
-      checkReadable(footer, path, { fields, match: 'name', storageNames: new Map() }, columns);
-      return {
-        columns: footer.columns,
-        file: {
-          path: localLocation(full),
-          format: 'PARQUET' as const,
-          fileSize: BigInt(size),
-          recordCount: footer.rows,
-          partition: {},
-          specId: 0,
-        },
-      };
-    } finally {
-      await handle.close();
+    seen.add(path);
+    const { location, size, footer, partition } = await inspectFile(source, path, keys, live, signal);
+    if (
+      (entry.rows !== undefined && entry.rows !== footer.rows) ||
+      (entry.size !== undefined && entry.size !== size)
+    ) {
+      throw new XTableError('UNREADABLE_FILE', 'Hudi snapshot and Parquet file disagree: ' + path);
     }
+    const columns = new ColumnIndex(footer.columns);
+    for (const field of fields) {
+      const node = columns.byName(field.name);
+      // Older files can omit an added nullable field. Partitions must stay self-contained.
+      if (!node && !field.required && !table.partitionBy.includes(field.name)) {
+        continue;
+      }
+      if (!node || (field.required && node.repetition !== 'required')) {
+        throw new XTableError(
+          'UNREADABLE_FILE',
+          `Column '${field.name}' is missing or has incompatible nullability in ${path}`,
+        );
+      }
+    }
+    checkReadable(footer, path, { fields, match: 'name', storageNames: new Map() }, columns);
+    return {
+      columns: footer.columns,
+      file: {
+        path: location,
+        format: 'PARQUET' as const,
+        fileSize: BigInt(size),
+        recordCount: footer.rows,
+        partition,
+        specId: 0,
+      },
+    };
   });
   let mapping: NameMapping = fields.map(({ id, name }) => ({ 'field-id': id, names: [name] }));
   for (const { columns } of files) {
     mapping = ignoreOtherColumns(mapping, columns);
   }
-  return { mapping: JSON.stringify(mapping), files: files.map((item) => item.file) };
+  const data = files.map((item) => item.file);
+  return {
+    mapping: JSON.stringify(mapping),
+    files: data,
+    live,
+    ...partitionLayout(table, keys, data, !!mirror),
+  };
 }

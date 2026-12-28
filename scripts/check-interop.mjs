@@ -80,7 +80,11 @@ async function fromIceberg(path) {
 async function fromHudi(path) {
   const args = ['hudi-to-iceberg', path];
   const schema = s.struct({ id: s.long(), part: s.string(), text: s.string() });
-  let table = await createTable(path, schema, { type: 'copy-on-write', recordKey: 'id' });
+  let table = await createTable(path, schema, {
+    type: 'copy-on-write',
+    recordKey: 'id',
+    partitionBy: 'part',
+  });
   table = await table.upsert(initial);
   sync(args, 'iceberg');
   assert.equal(sync([...args, '--dry-run']).targetState, 'missing');
@@ -101,7 +105,9 @@ async function fromHudi(path) {
   assert.equal(sync(args).schemaChanged, true);
   assert.equal(sync(args).status, 'up-to-date');
   check('iceberg', path, 3, [{ ...updated, quantity: null }, retained[1], extra], 2);
-  console.log('PyIceberg verified Hudi upserts, deletes and nullable additions across interruptions');
+  console.log(
+    'PyIceberg verified Hudi identity partitions, upserts, deletes and nullable additions across interruptions',
+  );
 }
 
 const root = await mkdtemp(join(tmpdir(), 'xtable-interop-'));

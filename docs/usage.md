@@ -101,7 +101,7 @@ formats would read them differently.
 
 - [Delta to Iceberg](delta-to-iceberg.md): format versions, history and
   the checks of each file.
-- [Hudi to Iceberg](hudi-to-iceberg.md) covers local Copy-on-Write tables,
+- [Hudi to Iceberg](hudi-to-iceberg.md) covers local and object storage Copy-on-Write tables,
   upserts and file retention.
 - [Iceberg to Delta](iceberg-to-delta.md): column mapping, partitions and
   table maintenance.

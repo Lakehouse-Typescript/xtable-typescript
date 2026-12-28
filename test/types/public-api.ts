@@ -1,4 +1,5 @@
 import { S3Storage } from 'delta-typescript/s3';
+import { S3Storage as HudiS3Storage } from 'hudi-typescript/s3';
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import type { PostgreSQLCatalog } from 'iceberg-typescript/catalog-sql';
 import { RestCatalog } from 'iceberg-typescript/rest';
@@ -68,6 +69,12 @@ if (reverse.targetState === 'existing') {
   void missing;
 }
 
+await syncHudiToIceberg('/lake/sales/orders', { target: { catalog: sql, table } });
+await syncHudiToIceberg(new HudiS3Storage('s3://lake/sales/orders'), {
+  target: { catalog: rest, table, io: localFileIO },
+  dryRun: true,
+  signal,
+});
 const hudiPlan: HudiToIcebergPreview = await syncHudiToIceberg('/lake/hudi', { dryRun: true });
 if (hudiPlan.targetState === 'existing') {
   hudiPlan.metadataLocation.toUpperCase();

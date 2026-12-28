@@ -8,6 +8,7 @@ import { getIcebergErrorCode } from 'iceberg-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { syncHudiToIceberg, syncIcebergToDelta } from '../dist/index.js';
 import { newIceberg, runCli, temporaryFolder } from './support/tables.mjs';
+import { localLocation } from '../dist/locations.js';
 
 const schema = s.struct({ id: s.long(), region: s.string(), amount: s.double().nullable() });
 const rows = [
@@ -43,6 +44,7 @@ test('Hudi snapshot keeps Parquet files, projects user columns and retries witho
   assert.equal(preview.targetState, 'missing');
   assert.equal(preview.snapshotId, undefined);
   assert.equal(preview.filesAdded, 2);
+  assert.deepEqual(preview.partitionBy, ['region']);
   assert.deepEqual(await readdir(path, { recursive: true }), before);
   const sync = await syncHudiToIceberg(pathToFileURL(path));
   assert.equal(sync.sourceInstant, first.instant);
@@ -51,6 +53,18 @@ test('Hudi snapshot keeps Parquet files, projects user columns and retries witho
   const mirror = await LocalTable.open(target);
   assert.equal(mirror.properties()['gc.enabled'], 'false');
   assert.equal((await mirror.planFiles()).length, 2);
+  assert.deepEqual(sync.partitionBy, ['region']);
+  assert.deepEqual(mirror.spec().fields, [
+    { name: 'region', transform: 'identity', 'source-id': 2, 'field-id': 1000 },
+  ]);
+  const where = { op: 'eq', column: 'region', value: 'West' };
+  const west = await mirror.planFiles({ where });
+  assert.deepEqual(
+    west.map(({ file }) => file.partition),
+    [{ region: 'West' }],
+  );
+  assert.deepEqual(await Array.fromAsync(mirror.scan({ where })), [rows[1]]);
+  assert.deepEqual(await mirror.planFiles({ where: { ...where, value: 'absent' } }), []);
   assert.equal((await readdir(target, { recursive: true })).filter((f) => f.endsWith('.parquet')).length, 0);
   const again = await syncHudiToIceberg(path);
   assert.equal(again.status, 'up-to-date');
@@ -68,6 +82,7 @@ test('Hudi snapshot keeps Parquet files, projects user columns and retries witho
   await second.delete({ where: "region = 'West'" });
   await syncHudiToIceberg(path);
   assert.deepEqual(await read(target), [changed]);
+  assert.deepEqual(await (await LocalTable.open(target)).planFiles({ where }), []);
   assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
 });
 
@@ -201,7 +216,7 @@ test('Hudi preserves decimals, binary data, large integers and timestamp precisi
 });
 
 test('nullable additions retain field IDs, old files, and the existing mirror', async (t) => {
-  const { path, table, target } = await source(t);
+  const { path, table, target } = await source(t, { partitionBy: 'region' });
   const first = await table.append(rows);
   const created = await syncHudiToIceberg(path);
   const old = await LocalTable.open(target);
@@ -215,6 +230,8 @@ test('nullable additions retain field IDs, old files, and the existing mirror', 
   assert.equal(schemaOnly.snapshotId, created.snapshotId);
   const current = await LocalTable.open(target);
   assert.equal(current.metadataVersion, old.metadataVersion + 1);
+  assert.deepEqual(current.spec(), old.spec());
+  assert.equal(current.spec().fields[0]['source-id'], 2);
   assert.deepEqual(
     current.schema.fields.map((f) => [f.name, f.id]),
     [
@@ -253,4 +270,149 @@ test('Hudi renames leave the existing mirror intact', async (t) => {
   }
   assert.equal((await LocalTable.open(target)).metadataLocation, created.metadataLocation);
   assert.deepEqual(await read(target), rows);
+});
+
+test('typed keys use stored values across Hive escapes, nulls and composite partitions', async (t) => {
+  const path = join(await temporaryFolder(t), 'events');
+  const fields = s.struct({ id: s.integer(), region: s.string().nullable(), day: s.date(), seq: s.long() });
+  const partitionBy = ['day', 'seq', 'region'];
+  const table = await createTable(path, fields, {
+    type: 'copy-on-write',
+    recordKey: 'id',
+    partitionBy,
+    hiveStylePartitioning: true,
+    'hoodie.datasource.write.partitionpath.urlencode': true,
+  });
+  const target = join(path, '_iceberg');
+  assert.deepEqual((await syncHudiToIceberg(path)).partitionBy, partitionBy);
+  assert.deepEqual(
+    (await LocalTable.open(target)).spec().fields.map((field) => field['source-id']),
+    [3, 4, 2],
+  );
+  const values = [
+    { id: 1, day: '2024-02-29', seq: 9007199254740993n, region: 'München/North + 20%' },
+    { id: 2, day: '2024-02-29', seq: 1n, region: null },
+    { id: 3, day: '2024-02-29', seq: 2n, region: '' },
+  ];
+  await table.append(values);
+  const sync = await syncHudiToIceberg(path);
+  assert.deepEqual(sync.partitionBy, partitionBy);
+  assert.deepEqual(sync.warnings, []);
+  const mirror = await LocalTable.open(target);
+  for (const { id, region, seq } of values) {
+    const where = { op: 'eq', column: 'seq', value: seq };
+    const planned = await mirror.planFiles({ where });
+    assert.deepEqual(
+      planned.map(({ file }) => file.partition),
+      [{ day: 19782, seq, region }],
+    );
+    assert.deepEqual(await Array.fromAsync(mirror.scan({ where })), [{ id, day: 19782, seq, region }]);
+  }
+  assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
+});
+
+test('mixed partition values keep other constant keys and preserve all rows', async (t) => {
+  const path = join(await temporaryFolder(t), 'mixed');
+  const table = await createTable(
+    path,
+    s.struct({ id: s.integer(), region: s.string().nullable(), year: s.integer() }),
+    { partitionBy: ['region', 'year'], recordKey: 'id' },
+  );
+  const input = [
+    { id: 1, region: null, year: 2024 },
+    { id: 2, region: '', year: 2024 },
+  ];
+  await table.append(input);
+  const plan = await syncHudiToIceberg(path, { dryRun: true });
+  assert.deepEqual(plan.partitionBy, ['year']);
+  assert.match(plan.warnings.join(' '), /region/);
+  const sync = await syncHudiToIceberg(path);
+  assert.deepEqual(sync.partitionBy, plan.partitionBy);
+  const mirror = await LocalTable.open(join(path, '_iceberg'));
+  assert.deepEqual(
+    (await mirror.planFiles()).map(({ file }) => file.partition),
+    [{ year: 2024 }],
+  );
+  assert.deepEqual(
+    (await Array.fromAsync(mirror.scan())).sort((a, b) => a.id - b.id),
+    input,
+  );
+  assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
+});
+
+test('a refresh that would break a pinned partition leaves the last snapshot readable', async (t) => {
+  const path = join(await temporaryFolder(t), 'pinned');
+  const table = await createTable(path, s.struct({ id: s.integer(), region: s.string().nullable() }), {
+    partitionBy: 'region',
+    recordKey: 'id',
+  });
+  const first = await table.append([{ id: 1, region: 'South' }]);
+  const created = await syncHudiToIceberg(path);
+  await first.append([
+    { id: 2, region: null },
+    { id: 3, region: '' },
+  ]);
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncHudiToIceberg(path, { dryRun }), { code: 'UNSUPPORTED_FEATURE' });
+  }
+  const mirror = await LocalTable.open(join(path, '_iceberg'));
+  assert.equal(mirror.metadataLocation, created.metadataLocation);
+  assert.deepEqual(await Array.fromAsync(mirror.scan()), [{ id: 1, region: 'South' }]);
+  const fresh = await syncHudiToIceberg(path, { target: join(path, '..', 'fresh') });
+  assert.deepEqual(fresh.partitionBy, []);
+});
+
+test('a custom Hudi generator retains SIMPLE keys and keeps timestamps as data', async (t) => {
+  const path = join(await temporaryFolder(t), 'transformed');
+  const table = await createTable(path, s.struct({ id: s.integer(), region: s.string(), time: s.long() }), {
+    partitionBy: ['region:SIMPLE', 'time:TIMESTAMP'],
+    recordKey: 'id',
+    'hoodie.keygen.timebased.timestamp.type': 'EPOCHMILLISECONDS',
+    'hoodie.keygen.timebased.output.dateformat': 'yyyy-MM-dd',
+    'hoodie.keygen.timebased.timezone': 'UTC',
+  });
+  await table.append([{ id: 1, region: 'West', time: 1234n }]);
+  const sync = await syncHudiToIceberg(path);
+  assert.deepEqual(sync.partitionBy, ['region']);
+  assert.match(sync.warnings.join(' '), /time/);
+  const mirror = await LocalTable.open(join(path, '_iceberg'));
+  assert.deepEqual(
+    (await mirror.planFiles()).map(({ file }) => file.partition),
+    [{ region: 'West' }],
+  );
+  await mirror.updateProperties({ 'xtable.target.partition-fields': '[]' });
+  await assert.rejects(syncHudiToIceberg(path), { code: 'TARGET_CHANGED' });
+});
+
+test('legacy unpartitioned mirrors keep their layout on refresh', async (t) => {
+  const { path, table, target } = await source(t, { partitionBy: 'region' });
+  await table.append(rows);
+  await LocalTable.create(
+    target,
+    {
+      type: 'struct',
+      'schema-id': 0,
+      fields: [
+        { id: 1, name: 'id', type: 'long', required: true },
+        { id: 2, name: 'region', type: 'string', required: true },
+        { id: 3, name: 'amount', type: 'double', required: false },
+      ],
+    },
+    {
+      formatVersion: 2,
+      properties: {
+        'gc.enabled': 'false',
+        'schema.name-mapping.default': JSON.stringify(
+          ['id', 'region', 'amount'].map((name, i) => ({ 'field-id': i + 1, names: [name] })),
+        ),
+        'xtable.source.id': localLocation(path),
+        'xtable.source.format': 'HUDI',
+      },
+    },
+  );
+  const result = await syncHudiToIceberg(path);
+  assert.deepEqual(result.partitionBy, []);
+  assert.deepEqual((await LocalTable.open(target)).spec().fields, []);
+  assert.deepEqual(await read(target), rows);
+  assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
 });

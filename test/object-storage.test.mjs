@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openTable } from 'delta-typescript';
+import { createTable, s, MemoryStorage } from 'hudi-typescript';
 import { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
-import { syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
+import { syncDeltaToIceberg, syncHudiToIceberg, syncIcebergToDelta } from '../dist/index.js';
 import { Bucket } from './support/bucket.mjs';
 import {
   icebergColumns,
@@ -66,3 +67,93 @@ for (const root of roots) {
     await assert.rejects(syncDeltaToIceberg(orders), rejectsWith('INVALID_ARGUMENT', /catalog/));
   });
 }
+
+test('Hudi storage range reads preserve object keys and publish only Iceberg metadata', async (t) => {
+  const root = 's3://lake/sales';
+  const bucket = new Bucket();
+  const catalog = await SQLiteCatalog.open(':memory:', { name: 'lake', warehouse: root, fileIO: bucket.io });
+  t.after(() => catalog.close());
+  await catalog.createNamespace(['db'], { location: root + '/db' });
+  const location = root + '/db/hudi';
+  const storage = new MemoryStorage(location);
+  const target = { catalog, table: { namespace: ['db'], name: 'hudi' }, io: bucket.io };
+  const source = await createTable(
+    storage,
+    s.struct({ id: s.string(), region: s.string(), amount: s.integer() }),
+    { type: 'copy-on-write', recordKey: 'id', partitionBy: 'region' },
+  );
+  const first = await source.upsert([
+    { id: 'a', region: 'East coast', amount: 2 },
+    { id: 'b', region: 'South', amount: 3 },
+  ]);
+  const exposeFiles = async () => {
+    for (const key of storage.keys()) {
+      if (key.endsWith('.parquet')) {
+        bucket.objects.set(location + '/' + key, await storage.read(key));
+      }
+    }
+  };
+  await exposeFiles();
+  const before = [...bucket.objects.keys()];
+  const reads = [];
+  const reader = {
+    location: location + '/',
+    list: storage.list.bind(storage),
+    stat: storage.stat.bind(storage),
+    async read(key, range, signal) {
+      if (key.endsWith('.parquet') && range) {
+        reads.push({ key, range, signal });
+      }
+      return storage.read(key, range);
+    },
+  };
+  await assert.rejects(syncHudiToIceberg(reader), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(
+    syncHudiToIceberg(reader, { target: { ...target, location: location + '/.hoodie' } }),
+    { code: 'INVALID_ARGUMENT' },
+  );
+  await assert.rejects(syncHudiToIceberg({ ...reader, location: 'relative' }, { target }), {
+    code: 'INVALID_ARGUMENT',
+  });
+  const signal = new AbortController().signal;
+  const plan = await syncHudiToIceberg(reader, { target, dryRun: true, signal });
+  assert.deepEqual([plan.targetState, plan.filesAdded], ['missing', 2]);
+  assert.deepEqual([...bucket.objects.keys()], before);
+  assert.ok(reads.some((read) => read.signal === signal && read.range.end > read.range.start));
+  const created = await syncHudiToIceberg(reader, { target });
+  assert.ok(created.metadataLocation.startsWith(location + '/_iceberg/metadata/'));
+  const mirror = await catalog.loadTable(target.table);
+  assert.deepEqual((await mirror.planFiles()).map(({ file }) => file.path).sort(), before.sort());
+  assert.deepEqual(created.partitionBy, ['region']);
+  const filtered = await mirror.planFiles({ where: { op: 'eq', column: 'region', value: 'South' } });
+  assert.deepEqual(
+    filtered.map(({ file }) => file.partition),
+    [{ region: 'South' }],
+  );
+  assert.deepEqual(await rowsOf(mirror), await rowsOf(first));
+  const latest = await first.upsert([{ id: 'a', region: 'East coast', amount: 6 }]);
+  await exposeFiles();
+  const controller = new AbortController();
+  const interrupted = {
+    ...reader,
+    async read(key, range, signal) {
+      const bytes = await reader.read(key, range, signal);
+      if (key.endsWith('.parquet')) {
+        controller.abort();
+      }
+      return bytes;
+    },
+  };
+  await assert.rejects(syncHudiToIceberg(interrupted, { target, signal: controller.signal }), {
+    name: 'AbortError',
+  });
+  assert.equal((await catalog.loadTable(target.table)).metadataLocation, created.metadataLocation);
+  const changed = await syncHudiToIceberg(storage, { target });
+  assert.deepEqual([changed.status, changed.filesAdded, changed.filesRemoved], ['updated', 1, 1]);
+  assert.deepEqual(await rowsOf(await catalog.loadTable(target.table)), await rowsOf(latest));
+  assert.equal((await syncHudiToIceberg(storage, { target })).status, 'up-to-date');
+  assert.equal(
+    [...bucket.objects.keys()].some((key) => key.includes('/_iceberg/') && key.endsWith('.parquet')),
+    false,
+  );
+});

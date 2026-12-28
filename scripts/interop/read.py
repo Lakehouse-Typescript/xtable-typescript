@@ -22,6 +22,11 @@ def read_iceberg(root):
     }
     version = max(versions)
     table = StaticTable.from_metadata(versions[version].as_uri())
+    if table.properties.get("xtable.source.format") == "HUDI":
+        fields = table.spec().fields
+        assert [(field.name, str(field.transform)) for field in fields] == [("part", "identity")]
+        assert list(table.scan(row_filter="part = 'absent'").plan_files()) == []
+        assert len(list(table.scan(row_filter="part = 'p1'").plan_files())) >= 1
     return version, table.metadata.format_version, table.scan().to_arrow()
 
 

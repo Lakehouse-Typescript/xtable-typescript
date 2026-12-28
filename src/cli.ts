@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import process from 'node:process';
-import { catalogTable, deltaTable, deltaTableOf } from './cli-tables.js';
+import { catalogTable, deltaTable, deltaTableOf, hudiTable } from './cli-tables.js';
 import { syncDeltaToIceberg } from './delta-to-iceberg/sync.js';
 import { XTableError, countOf, errorMessage, getXTableErrorCode } from './errors.js';
 import { syncHudiToIceberg } from './hudi-to-iceberg.js';
@@ -13,12 +13,12 @@ const invokedName = process.argv[1]?.split(/[\\/]/).pop();
 const cliName = invokedName === 'xtable-ts' || invokedName === 'xtable-typescript' ? invokedName : 'xtable';
 
 const usage = `Usage: ${cliName} delta-to-iceberg <delta table> [options]
-       ${cliName} hudi-to-iceberg <local Copy-on-Write table> [options]
+       ${cliName} hudi-to-iceberg <Copy-on-Write table> [options]
        ${cliName} iceberg-to-delta <iceberg table> [options]
 
-A Delta table is a local directory or an s3:// location. An Iceberg table is a
-local directory, or a name such as sales.orders together with --rest.
-Hudi uses local Copy-on-Write tables and defaults to the _iceberg subfolder.
+Delta and Hudi tables use local directories or s3:// locations. An Iceberg table
+is a local directory or a name such as sales.orders together with --rest.
+Local Iceberg mirrors default to the _iceberg subfolder.
 
 Options:
   --target <table>        Destination for the other format
@@ -52,16 +52,14 @@ interface Report extends FileChanges {
 
 const commands: Readonly<Record<string, (source: string, values: Values) => Promise<Report>>> = {
   async 'hudi-to-iceberg'(source, values) {
-    const { target } = values;
-    if (
-      values.rest !== undefined ||
-      values.warehouse !== undefined ||
-      values.rebuild ||
-      values['format-version'] !== undefined
-    ) {
-      throw new XTableError('INVALID_ARGUMENT', 'Hudi sync supports a local --target, --dry-run and --json');
+    if (values.rebuild || values['format-version'] !== undefined) {
+      throw new XTableError('INVALID_ARGUMENT', 'Hudi sync refreshes an Iceberg v2 mirror incrementally');
     }
-    return syncHudiToIceberg(source, {
+    if (values.warehouse !== undefined && values.rest === undefined) {
+      throw new XTableError('INVALID_ARGUMENT', 'Supply --rest with --warehouse');
+    }
+    const target = await icebergTarget(values);
+    return syncHudiToIceberg(await hudiTable(source), {
       dryRun: values['dry-run'],
       signal: interrupt.signal,
       ...(target !== undefined && { target }),

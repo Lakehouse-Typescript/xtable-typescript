@@ -43,6 +43,9 @@ test('explains mistakes with an exit code of 1', async (context) => {
     [['delta-to-iceberg', folder, '--unknown'], /^INVALID_ARGUMENT: .*--unknown/],
     [['delta-to-iceberg', folder, '--format-version', '4'], /must be 2 or 3/],
     [['iceberg-to-delta', folder, '--format-version', '2'], /belongs to delta-to-iceberg/],
+    [['hudi-to-iceberg', 's3://lake/sales/orders'], /catalog target/],
+    [['hudi-to-iceberg', folder, '--warehouse', 'sales'], /--rest/],
+    [['hudi-to-iceberg', folder, '--rebuild'], /Iceberg v2/],
     [['delta-to-iceberg', join(folder, 'none')], /^TABLE_NOT_FOUND/],
   ];
   await Promise.all(

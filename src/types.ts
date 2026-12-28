@@ -13,12 +13,37 @@ export interface DeltaStorageLocation {
 /** A local directory, a `file:` URL, or a table behind a storage adapter. */
 export type DeltaLocation = string | URL | DeltaStorageLocation;
 
+/** Read side of a Hudi storage adapter. Keeps the Hudi package optional for other syncs. */
+export interface HudiStorageReader {
+  /** Absolute object storage URI of the table root, for example `s3://bucket/orders`. */
+  readonly location: string;
+  list(
+    directory: string,
+    signal?: AbortSignal,
+  ): Promise<
+    readonly {
+      readonly name: string;
+      readonly directory: boolean;
+      readonly size: number;
+    }[]
+  >;
+  stat(key: string, signal?: AbortSignal): Promise<{ readonly size: number } | undefined>;
+  read(
+    key: string,
+    range?: { readonly start: number; readonly end: number },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array>;
+}
+
+/** A local directory, a `file:` URL, or a Hudi object storage adapter. */
+export type HudiLocation = string | URL | HudiStorageReader;
+
 /** An Iceberg table in a REST or SQL catalog of `iceberg-typescript`. */
 export interface IcebergCatalogTable {
   readonly catalog: IcebergCatalog;
   readonly table: TableIdentifier;
   /**
-   * Location for a new table. Defaults to the Delta table, with the metadata in its `_iceberg` folder,
+   * Location for a new table. Defaults to the source table, with the metadata in its `_iceberg` folder,
    * because many catalogs only give access to files below the location of a table.
    */
   readonly location?: string;

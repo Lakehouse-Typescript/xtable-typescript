@@ -2,7 +2,7 @@
 
 ```text
 xtable delta-to-iceberg <delta table> [options]
-xtable hudi-to-iceberg <local Copy-on-Write table> [options]
+xtable hudi-to-iceberg <Copy-on-Write table> [options]
 xtable iceberg-to-delta <iceberg table> [options]
 ```
 
@@ -18,8 +18,9 @@ xtable iceberg-to-delta <iceberg table> [options]
 | `--version` | Print the installed version |
 | `-h`, `--help` | Show usage and available options |
 
-The [Hudi command](hudi-to-iceberg.md) accepts a local `--target`, `--dry-run`
-and `--json`.
+The [Hudi command](hudi-to-iceberg.md) reads local or S3 Copy-on-Write
+tables. Use a local directory for a local mirror, or combine `--rest`
+and `--target` to publish a named Iceberg table.
 
 The exit code is 0 for a finished sync, 1 for an error and 130 after Ctrl+C.
 
@@ -31,6 +32,10 @@ export ICEBERG_REST_TOKEN=...
 npx xtable delta-to-iceberg s3://lake/sales/orders \
   --rest https://catalog.example.com --target sales.orders
 npx xtable iceberg-to-delta sales.events --rest https://catalog.example.com
+
+npm install hudi-typescript
+npx xtable hudi-to-iceberg s3://lake/sales/shipments \
+  --rest https://catalog.example.com --target sales.shipments
 ```
 
 | Variable | Meaning |

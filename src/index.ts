@@ -17,6 +17,8 @@ export type {
   DeltaLocation,
   DeltaStorageLocation,
   FileChanges,
+  HudiLocation,
+  HudiStorageReader,
   IcebergCatalogTable,
   IcebergLocation,
   SyncOptions,
