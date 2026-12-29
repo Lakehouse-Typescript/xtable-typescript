@@ -63,6 +63,11 @@ The Iceberg table has `gc.enabled=false`. This protects the data files that both
 tables share, and the sync itself removes old Iceberg metadata after
 `historyRetentionMs`. Run VACUUM on the Delta table as usual.
 
+By default, XTable uses the full `delta.deletedFileRetentionDuration` interval,
+including microseconds, and rounds the total up to a whole millisecond.
+If the setting needs correction, XTable keeps the snapshots and returns a
+warning. Set `historyRetentionMs` to choose an explicit retention period.
+
 After you move or copy the folder of a table, sync once with `rebuild`, because
 Iceberg metadata holds absolute locations.
 

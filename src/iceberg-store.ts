@@ -115,10 +115,11 @@ export function icebergStore(target: IcebergLocation): IcebergStore {
     return new DirectoryStore(localDirectory(target));
   }
   const { catalog, table, io = localFileIO, location } = target;
+  const identifier = { namespace: [...table.namespace], name: table.name };
   const place = (source: string): Placement => catalogPlacement(source, location);
   return isRestCatalog(catalog)
-    ? new RestStore(catalog, table, io, place)
-    : new SqlStore(catalog, table, io, place);
+    ? new RestStore(catalog, identifier, io, place)
+    : new SqlStore(catalog, identifier, io, place);
 }
 
 function isRestCatalog(catalog: IcebergCatalog): catalog is RestStoreCatalog {

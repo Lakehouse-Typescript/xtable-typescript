@@ -86,6 +86,20 @@ test('Hudi snapshot keeps Parquet files, projects user columns and retries witho
   assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
 });
 
+test('Hudi validates the original target URL before publishing', async (t) => {
+  const { path, table, target, outside } = await source(t);
+  await table.upsert(rows);
+  const url = pathToFileURL(join(path, 'data'));
+  const unsafe = syncHudiToIceberg(path, { target: url });
+  url.href = pathToFileURL(outside).href;
+  await assert.rejects(unsafe, { code: 'INVALID_ARGUMENT' });
+  const safe = syncHudiToIceberg(path, { target: url });
+  url.href = pathToFileURL(path).href;
+  assert.equal((await safe).status, 'created');
+  assert.deepEqual(await read(outside), rows);
+  await assert.rejects(stat(target), { code: 'ENOENT' });
+});
+
 test('Hudi publishes the first snapshot and sync markers together, including after interruption', async (t) => {
   const { path, table, target } = await source(t);
   const latest = await table.upsert(rows);

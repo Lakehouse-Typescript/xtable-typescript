@@ -57,6 +57,11 @@ If a checkpoint is interrupted, a repeat sync at that version completes it
 and keeps the same Delta version. A dry run leaves maintenance for the next
 regular sync.
 
+Cleanup uses `delta.logRetentionDuration`, which defaults to 30 days. XTable
+checks each retained version before removing old deletion vectors, including
+vectors used only by an intermediate version. If the interval needs correction,
+the checkpoint stays available and a warning explains why cleanup was deferred.
+
 Spark's `remove_orphan_files` skips the `_delta_log` and `_xtable` folders. With
 `iceberg-typescript`, pass the data folder:
 

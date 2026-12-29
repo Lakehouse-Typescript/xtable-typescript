@@ -4,6 +4,10 @@ Pass a table of a catalog wherever a sync takes an Iceberg table. The REST, SQL
 and other catalogs of
 [iceberg-typescript](https://www.npmjs.com/package/iceberg-typescript) work.
 
+Each sync captures the table name, namespace and explicit locations when it
+starts. On a commit conflict, XTable reloads the latest metadata for the same
+tables. Keep the catalog and storage clients open until the sync completes.
+
 ## Delta on S3 to an Iceberg REST catalog
 
 ```sh

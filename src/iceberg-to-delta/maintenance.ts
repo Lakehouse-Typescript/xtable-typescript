@@ -4,14 +4,16 @@ import type { DeltaTable } from 'delta-typescript';
 import { vectorPath } from '../binary.js';
 import { mapConcurrent } from '../concurrency.js';
 import type { DeltaStore } from '../delta-store.js';
-import { errorMessage } from '../errors.js';
-import { parseInterval } from '../intervals.js';
+import { XTableError, errorMessage } from '../errors.js';
+import { retentionMillis } from '../intervals.js';
+import { isRecord } from '../json.js';
 import { vectorFolder } from './deletes.js';
 import type { ReadOptions } from './files.js';
+import { commitKey } from './target.js';
 
 const checkpointInterval = 10n;
 const day = 86_400_000;
-const defaultLogRetention = 30 * day;
+const vectorFile = /^deletion_vector_[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.bin$/i;
 
 /** Check for a classic or UUID checkpoint left by a previous attempt. */
 async function hasCheckpoint({ storage }: DeltaStore, version: bigint): Promise<boolean> {
@@ -37,6 +39,7 @@ export async function maintainLog(
   if (version === 0n || version % checkpointInterval !== 0n) {
     return [];
   }
+  let phase = 'The checkpoint';
   try {
     // The log commit may have survived an interruption before checkpointing.
     if (existing && (await hasCheckpoint(target, version))) {
@@ -46,13 +49,16 @@ export async function maintainLog(
     const table = existing ?? (await target.open());
     await table.checkpoint();
     if (target.storage.remove && target.storage.stat) {
+      phase = 'Log cleanup';
+      const retention = retentionMillis(table.metadata.configuration, 'delta.logRetentionDuration');
       await table.metadataCleanup();
-      await removeUnusedVectors(target, table, options);
+      phase = 'Deletion vector cleanup';
+      await removeUnusedVectors(target, table, retention, options);
     }
     return [];
   } catch (error) {
     options.signal?.throwIfAborted();
-    return [`The checkpoint after version ${version} failed: ${errorMessage(error)}`];
+    return [`${phase} after version ${version} failed: ${errorMessage(error)}`];
   }
 }
 
@@ -60,47 +66,85 @@ export async function maintainLog(
 async function removeUnusedVectors(
   target: DeltaStore,
   table: DeltaTable,
+  retention: number,
   options: ReadOptions,
 ): Promise<void> {
   const { storage } = target;
-  const retention =
-    parseInterval(table.metadata.configuration['delta.logRetentionDuration']) ?? defaultLogRetention;
-  const oldest = Date.now() - retention;
+  // Delta rounds the log cleanup cutoff down to the start of the UTC day.
+  const oldest = Math.floor((Date.now() - retention) / day) * day;
   const entries = await (storage.listWithModificationTimes?.(vectorFolder) ?? storage.list(vectorFolder));
-  const used = vectorNames(table);
-  const unused = entries.filter(
-    // A sync writes its vectors shortly before the version that uses them.
-    ({ name, modifiedAt = Infinity }) => !used.has(name) && modifiedAt < oldest - day,
-  );
-  if (unused.length === 0) {
+  const candidates = new Set<string>();
+  for (const { name, modifiedAt = Infinity } of entries) {
+    // Give an in-flight sync a day to publish its vectors.
+    if (vectorFile.test(name) && modifiedAt < oldest - day) {
+      candidates.add(name);
+    }
+  }
+  protectSnapshot(candidates, table);
+  if (!candidates.size) {
     return;
   }
-  const usedBefore = await namesAt(table, oldest);
-  const expired = usedBefore ? unused.filter(({ name }) => !usedBefore.has(name)) : [];
-  await mapConcurrent(
-    expired,
-    options.concurrency,
-    ({ name }) => storage.remove?.(`${vectorFolder}/${name}`) ?? Promise.resolve(),
-  );
-}
-
-async function namesAt(table: DeltaTable, timestamp: number): Promise<ReadonlySet<string> | undefined> {
+  let anchor: DeltaTable;
   try {
-    return vectorNames(await table.atTimestamp(timestamp));
+    anchor = await table.atTimestamp(oldest);
   } catch (error) {
     if (getDeltaErrorCode(error) === 'VERSION_ERROR') {
       return;
     }
     throw error;
   }
+  protectSnapshot(candidates, anchor);
+  // A restored file can predate its first commit. Check each intervening add once
+  // before removing anything, even when neither endpoint refers to the vector.
+  for (let version = anchor.version + 1n; version < table.version && candidates.size; version++) {
+    options.signal?.throwIfAborted();
+    const bytes = await storage.read(commitKey(version), undefined, options.signal);
+    protectCommit(candidates, bytes);
+  }
+  await mapConcurrent([...candidates], options.concurrency, async (name) => {
+    options.signal?.throwIfAborted();
+    await storage.remove?.(`${vectorFolder}/${name}`);
+  });
 }
 
-function vectorNames(table: DeltaTable): ReadonlySet<string> {
-  return new Set(
-    table
-      .files()
-      .flatMap(({ deletionVector }) =>
-        deletionVector ? [basename(vectorPath(deletionVector.pathOrInlineDv))] : [],
-      ),
-  );
+function protectSnapshot(candidates: Set<string>, table: DeltaTable): void {
+  for (const file of table.files()) {
+    protectVector(candidates, file.deletionVector);
+  }
+}
+
+function protectCommit(candidates: Set<string>, bytes: Uint8Array): void {
+  const text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') {
+      continue;
+    }
+    const action: unknown = JSON.parse(line);
+    if (!isRecord(action) || ('add' in action && !isRecord(action.add))) {
+      throw new XTableError('CORRUPT_DATA', 'Invalid action in the retained Delta log');
+    }
+    if (isRecord(action.add)) {
+      protectVector(candidates, action.add.deletionVector);
+    }
+  }
+}
+
+function protectVector(candidates: Set<string>, vector: unknown): void {
+  if (vector == null) {
+    return;
+  }
+  if (!isRecord(vector) || typeof vector.pathOrInlineDv !== 'string') {
+    throw new XTableError('CORRUPT_DATA', 'Invalid deletion vector in the retained Delta log');
+  }
+  const { storageType, pathOrInlineDv } = vector;
+  if (storageType === 'u') {
+    candidates.delete(basename(vectorPath(pathOrInlineDv)));
+  } else if (storageType === 'p') {
+    candidates.delete(basename(decodeURIComponent(pathOrInlineDv)));
+  } else if (storageType !== 'i') {
+    throw new XTableError(
+      'UNSUPPORTED_FEATURE',
+      'Unknown deletion vector storage type in the retained Delta log',
+    );
+  }
 }

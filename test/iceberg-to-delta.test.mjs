@@ -403,6 +403,30 @@ test('a lost commit response retains the published deletion vector and retries o
   await assertSameRows(folder, folder, 5);
 });
 
+test('a commit conflict retries the original Delta destination', async (context) => {
+  const root = await temporaryFolder(context);
+  const folder = join(root, 'orders');
+  await (await newIceberg(folder)).append(numbers(0, 3));
+  const storage = new FileStorage(folder);
+  const other = new FileStorage(join(root, 'other'), { allowExternalFiles: true });
+  const target = { storage, location: folder };
+  const create = storage.create.bind(storage);
+  let attempts = 0;
+  context.mock.method(storage, 'create', async (key, bytes) => {
+    if (key.endsWith('.json') && ++attempts === 1) {
+      return false;
+    }
+    return create(key, bytes);
+  });
+  const operation = syncIcebergToDelta(folder, { target });
+  target.storage = other;
+  target.location = other.root;
+  assert.equal((await operation).status, 'created');
+  assert.equal(attempts, 2);
+  await assertSameRows(folder, folder, 3);
+  await assert.rejects(openTable(other), { deltaCode: 'VERSION_ERROR' });
+});
+
 test('a storage retry that sees its own log commit keeps the referenced vector', async (context) => {
   const folder = await temporaryFolder(context);
   const source = await (await newIceberg(folder)).append(numbers(0, 5));

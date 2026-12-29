@@ -187,7 +187,27 @@ test('reads Delta durations', () => {
   assert.equal(parseInterval('interval 1 week'), 604_800_000);
   assert.equal(parseInterval('INTERVAL 2 days 3 hours'), 183_600_000);
   assert.equal(parseInterval('30 days'), 2_592_000_000);
-  for (const text of [undefined, '', 'interval 1 month', 'interval x days', 'interval -1 days']) {
+  assert.equal(parseInterval('  INTERVAL 60 days 1 Microsecond  '), 5_184_000_001);
+  assert.equal(parseInterval('600 microseconds 400 microseconds'), 1);
+  assert.equal(parseInterval('1 millisecond 1001 microseconds'), 3);
+  assert.equal(parseInterval('0 seconds'), 0);
+  assert.equal(parseInterval('9007199254740991000 microseconds'), Number.MAX_SAFE_INTEGER);
+  for (const text of [
+    undefined,
+    '',
+    'interval 1 month',
+    'interval x days',
+    'interval -1 days',
+    'interval 1 day -1 hour',
+    'interval 5 hours extra',
+    'bad 1 week',
+    '1 day extra 2 hours',
+    '1.5 hours',
+    '1e3 seconds',
+    '1 constructor',
+    '00000000000000000001 seconds',
+    '9007199254740991001 microseconds',
+  ]) {
     assert.equal(parseInterval(text), undefined, text);
   }
 });

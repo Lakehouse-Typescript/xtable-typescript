@@ -14,7 +14,7 @@ import {
 } from '../iceberg-store.js';
 import type { IcebergStore, TableChange, TableDefinition } from '../iceberg-store.js';
 import { pathWithin, resolvedDirectory } from '../locations.js';
-import { parseInterval } from '../intervals.js';
+import { retentionMillis } from '../intervals.js';
 import { nameMappingProperty, readNameMapping } from '../name-mapping.js';
 import { assertOriginal } from '../origin.js';
 import { checkSyncOptions, retryConflicts } from '../options.js';
@@ -65,8 +65,6 @@ interface DeltaToIcebergDetails extends FileChanges {
 }
 
 type Settings = Checked<DeltaToIcebergOptions>;
-
-const week = 604_800_000;
 
 /** A read-only plan. Version fields describe the target before the proposed changes. */
 export type DeltaToIcebergPreview = DeltaToIcebergDetails & IcebergPreviewState;
@@ -423,9 +421,10 @@ class DeltaToIcebergSync {
 
   /** The sync is already published here, so a failure becomes a warning. */
   async #trim(table: IcebergTable, delta: DeltaTable): Promise<TrimmedTable> {
-    const kept = parseInterval(delta.metadata.configuration['delta.deletedFileRetentionDuration']);
-    const retentionMs = this.settings.historyRetentionMs ?? kept ?? week;
     try {
+      const retentionMs =
+        this.settings.historyRetentionMs ??
+        retentionMillis(delta.metadata.configuration, 'delta.deletedFileRetentionDuration');
       const trimmed = await trimHistory(table, this.store, { ...this.settings, retentionMs });
       return { table: trimmed, warnings: [] };
     } catch (error) {

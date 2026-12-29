@@ -115,12 +115,18 @@ test('Hudi storage range reads preserve object keys and publish only Iceberg met
   await assert.rejects(syncHudiToIceberg({ ...reader, location: 'relative' }, { target }), {
     code: 'INVALID_ARGUMENT',
   });
+  await assert.rejects(syncHudiToIceberg({ location: 'relative' }, { target }), {
+    code: 'INVALID_ARGUMENT',
+  });
   const signal = new AbortController().signal;
   const plan = await syncHudiToIceberg(reader, { target, dryRun: true, signal });
   assert.deepEqual([plan.targetState, plan.filesAdded], ['missing', 2]);
   assert.deepEqual([...bucket.objects.keys()], before);
   assert.ok(reads.some((read) => read.signal === signal && read.range.end > read.range.start));
-  const created = await syncHudiToIceberg(reader, { target });
+  const request = { ...reader };
+  const operation = syncHudiToIceberg(request, { target });
+  request.location = root + '/db/other';
+  const created = await operation;
   assert.ok(created.metadataLocation.startsWith(location + '/_iceberg/metadata/'));
   const mirror = await catalog.loadTable(target.table);
   assert.deepEqual((await mirror.planFiles()).map(({ file }) => file.path).sort(), before.sort());

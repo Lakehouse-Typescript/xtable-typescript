@@ -671,6 +671,55 @@ test('history expires through the latest unreadable snapshot across repeated sch
   assert.equal(await trimHistory(retained, store, { retentionMs: 60_000 }), retained);
 });
 
+test('keeps mirrored snapshots for the full Delta retention interval', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (
+    await newDelta(folder)
+  ).setProperties({
+    'delta.deletedFileRetentionDuration': 'interval 60 days 1 microsecond',
+  });
+  const first = await table.append(numbers(0, 2));
+  await syncDeltaToIceberg(folder);
+  await first.append(numbers(2, 4));
+  await syncDeltaToIceberg(folder);
+  const now = Date.now();
+  const day = 86_400_000;
+  const clock = context.mock.method(Date, 'now', () => now + 45 * day);
+  assert.deepEqual((await syncDeltaToIceberg(folder)).warnings, []);
+  assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 2);
+  clock.mock.mockImplementation(() => now + 61 * day);
+  assert.deepEqual((await syncDeltaToIceberg(folder)).warnings, []);
+  assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 1);
+  await assertSameRows(folder, mirror(folder), 4);
+});
+
+test('keeps snapshots and warns about invalid retention unless the caller overrides it', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newDelta(folder)).append(numbers(0, 2));
+  await table.append(numbers(2, 4));
+  await editCommit(folder, 0, (action) => {
+    if (action.metaData) {
+      action.metaData.configuration['delta.deletedFileRetentionDuration'] = 'interval 0 days extra';
+    }
+    return action;
+  });
+  const first = await syncDeltaToIceberg(folder);
+  assert.match(first.warnings.join(), /delta\.deletedFileRetentionDuration/);
+  await (await openTable(folder)).append(numbers(4, 5));
+  const second = await syncDeltaToIceberg(folder);
+  assert.match(second.warnings.join(), /delta\.deletedFileRetentionDuration/);
+  assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 2);
+  const now = Date.now();
+  context.mock.method(Date, 'now', () => now + 10 * 86_400_000);
+  const unchanged = await syncDeltaToIceberg(folder);
+  assert.match(unchanged.warnings.join(), /delta\.deletedFileRetentionDuration/);
+  assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 2);
+  const override = await syncDeltaToIceberg(folder, { historyRetentionMs: 0 });
+  assert.deepEqual(override.warnings, []);
+  assert.equal((await LocalTable.open(mirror(folder))).metadata.snapshots.length, 1);
+  await assertSameRows(folder, mirror(folder), 5);
+});
+
 test('forgets snapshots after the retention time', async (context) => {
   const folder = await temporaryFolder(context);
   let table = await newDelta(folder);

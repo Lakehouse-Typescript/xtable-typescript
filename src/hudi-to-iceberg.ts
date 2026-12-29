@@ -23,6 +23,7 @@ import type {
   FileChanges,
   HudiLocation,
   HudiStorageReader,
+  IcebergCatalogTable,
   IcebergLocation,
   SyncOptions,
   SyncStatus,
@@ -86,9 +87,34 @@ async function checkMirrorLocation(mirror: IcebergTable, target: string, resolve
   }
 }
 
-function targetFor(root: string | HudiStorageReader, target?: IcebergLocation): IcebergLocation {
+function hudiRoot(source: HudiLocation): string | HudiStorageReader {
+  if (typeof source === 'string' || source instanceof URL) {
+    return localDirectory(source);
+  }
+  return {
+    location: source.location,
+    list: (...args) => source.list(...args),
+    stat: (...args) => source.stat(...args),
+    read: (...args) => source.read(...args),
+  };
+}
+
+function catalogTarget({ catalog, table, io, location }: IcebergCatalogTable): IcebergCatalogTable {
+  return { catalog, table, ...(io && { io }), ...(location !== undefined && { location }) };
+}
+
+function targetFor(
+  root: string | HudiStorageReader,
+  requested?: IcebergLocation,
+): string | IcebergCatalogTable {
+  const target =
+    requested && typeof requested !== 'string' && !(requested instanceof URL)
+      ? catalogTarget(requested)
+      : requested;
   if (typeof root === 'string') {
-    return target ?? join(root, icebergFolder);
+    return typeof target === 'string' || target instanceof URL
+      ? localDirectory(target)
+      : (target ?? join(root, icebergFolder));
   }
   if (
     !/^[a-z][a-z\d+.-]*:\/\/[^/]/i.test(root.location) ||
@@ -121,13 +147,17 @@ function targetFor(root: string | HudiStorageReader, target?: IcebergLocation): 
   return target;
 }
 
-async function checkLocalTarget(directory: string, target: IcebergLocation, mirror?: IcebergTable) {
-  const catalog = typeof target !== 'string' && !(target instanceof URL);
+async function checkLocalTarget(
+  directory: string,
+  target: string | IcebergCatalogTable,
+  mirror?: IcebergTable,
+) {
+  const catalog = typeof target !== 'string';
   let path: string | undefined;
   if (catalog) {
     path = target.location === undefined ? join(directory, icebergFolder) : localPaths(target.location)[0];
   } else {
-    path = localDirectory(target);
+    path = target;
   }
   if (!path) {
     return;
@@ -160,7 +190,7 @@ export async function syncHudiToIceberg(
   options: HudiToIcebergOptions = {},
 ): Promise<HudiToIcebergResult | HudiToIcebergPreview> {
   const { concurrency, signal, dryRun = false } = checkSyncOptions(options);
-  const root = typeof source === 'string' || source instanceof URL ? localDirectory(source) : source;
+  const root = hudiRoot(source);
   const target = targetFor(root, options.target);
   const store = icebergStore(target);
   const details = await retryConflicts<HudiToIcebergDetails>(signal, async () => {

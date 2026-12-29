@@ -71,7 +71,9 @@ export async function syncIcebergToDelta(
 ): Promise<IcebergToDeltaResult | IcebergToDeltaPreview> {
   const settings = checkSyncOptions(options);
   const source = icebergStore(iceberg);
-  const details = await retryConflicts(settings.signal, () => new IcebergToDeltaSync(source, settings).run());
+  settings.signal?.throwIfAborted();
+  const sync = new IcebergToDeltaSync(source, settings);
+  const details = await retryConflicts(settings.signal, () => sync.run());
   if (!settings.dryRun) {
     return { ...details, dryRun: false };
   }
@@ -87,10 +89,14 @@ interface SyncPlan extends CommitPlan {
 }
 
 class IcebergToDeltaSync {
+  readonly target: DeltaStore | undefined;
+
   constructor(
     readonly source: IcebergStore,
     readonly settings: Settings,
-  ) {}
+  ) {
+    this.target = settings.target === undefined ? undefined : deltaStore(settings.target);
+  }
 
   async run(): Promise<IcebergToDeltaDetails> {
     const { dryRun, rebuild, signal } = this.settings;
@@ -115,9 +121,8 @@ class IcebergToDeltaSync {
   }
 
   async #load() {
-    const location = this.settings.target;
-    if (location !== undefined) {
-      const target = deltaStore(location);
+    if (this.target) {
+      const target = this.target;
       const delta = await this.#openTarget(target);
       return { table: await this.#open(), target, delta, state: delta && readMirrorState(delta, target) };
     }
