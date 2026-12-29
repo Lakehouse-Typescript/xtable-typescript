@@ -7,6 +7,7 @@
 - [Expose a Hudi Copy-on-Write snapshot as Iceberg](docs/hudi-to-iceberg.md), including nested structs, arrays, maps, identity partitions, upserts, deletes and nullable column additions, using the original Parquet files. Publish local and object storage snapshots to a [SQL or REST catalog](docs/hudi-to-iceberg.md#publish-to-an-iceberg-catalog).
 - Read a Delta table through Iceberg or an Iceberg table through Delta by writing companion metadata.
 - Keep the Parquet files in place and carry over column changes, partition information and file statistics.
+- [Reopen a published Delta and Iceberg pair](docs/mirror-pairs.md) by Delta version or saved JSON receipt.
 
 ## Preserve row deletes
 

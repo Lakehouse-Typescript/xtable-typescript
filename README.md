@@ -1,6 +1,6 @@
-# XTable TypeScript — Sync Iceberg, Delta Lake and Hudi tables
+# XTable TypeScript
 
-Share Parquet files across table formats by writing a second set of metadata. Sync Delta Lake or Apache Hudi Copy-on-Write tables to Apache Iceberg, or create a Delta Lake mirror of an Iceberg table.
+Let two table formats share the same Parquet files. XTable writes the metadata for an Iceberg mirror of a Delta Lake or Apache Hudi Copy-on-Write table. It can also create a Delta Lake mirror of an Iceberg table.
 
 Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -10,13 +10,13 @@ Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xta
 
 ## Quick start
 
-Install XTable with the Delta writer and Iceberg reader for this local example.
+Write an order with Delta Lake, then read it through Apache Iceberg. Install XTable and both table libraries.
 
 ```sh
 npm install xtable-typescript delta-typescript iceberg-typescript
 ```
 
-Save this as `mirror.mjs` and run `node mirror.mjs`. It writes a Delta order, creates an Iceberg mirror and reads the ID through Iceberg.
+Save this as `mirror.mjs` and run `node mirror.mjs`. It syncs the table twice and removes its temporary directory when it finishes.
 
 ```js
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -39,11 +39,28 @@ try {
 }
 ```
 
-Expect `created`, `42n` and `up-to-date`. The first sync writes Iceberg metadata to `_iceberg`. The second verifies the Delta snapshot and reuses the mirror. The script removes its temporary directory on exit.
+| Output | What happened |
+| --- | --- |
+| `created` | The first sync wrote Iceberg metadata to `_iceberg`. |
+| `42n` | The Iceberg reader found the order written through Delta. |
+| `up-to-date` | The second sync verified the same Delta snapshot and reused the mirror. |
+
+## Reopen a report
+
+To reproduce a report, [save the publication shared by both formats](docs/mirror-pairs.md). Replace the paths with an existing Delta table and its Iceberg mirror. The first command records the pair in `close.json`. The second reopens that exact pair, even after another sync.
+
+```sh
+npx xtable match /lake/orders /lake/orders/_iceberg --json > close.json
+npx xtable match /lake/orders /lake/orders/_iceberg --pin close.json
+```
+
+Keep the table history, metadata and shared files for as long as you need to reproduce the report.
 
 ## Sync an existing table
 
-Choose a direction and run the [CLI](docs/command-line.md) after each source commit. Use `--dry-run` to preview a sync. Hudi mirrors [preserve compatible identity partitions](docs/hudi-to-iceberg.md#preserve-identity-partitions) and follow upserts, deletes and nullable column additions. Use the [TypeScript API](docs/hudi-to-iceberg.md#publish-to-an-iceberg-catalog) to publish Hudi tables from a local directory or object storage to an Iceberg catalog.
+Choose a direction and run the [CLI](docs/command-line.md) after each source commit. Use `--dry-run` to preview a sync.
+
+Hudi mirrors [preserve compatible identity partitions](docs/hudi-to-iceberg.md#preserve-identity-partitions) and follow upserts, deletes and nullable column additions. Use the [TypeScript API](docs/hudi-to-iceberg.md#publish-to-an-iceberg-catalog) to publish Hudi tables from a local directory or object storage to an Iceberg catalog.
 
 [Delta to Iceberg](docs/delta-to-iceberg.md) · [Hudi to Iceberg](docs/hudi-to-iceberg.md) · [Iceberg to Delta](docs/iceberg-to-delta.md) · [Catalogs and storage](docs/catalogs-and-storage.md) · [Resume a sync](docs/usage.md#resume-an-interrupted-sync)
 

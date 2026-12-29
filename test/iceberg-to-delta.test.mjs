@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { FileStorage, openTable } from 'delta-typescript';
 import { identity, partitionBy, truncate } from 'iceberg-typescript/metadata';
 import { LocalTable } from 'iceberg-typescript/table';
+import { stringifyJson } from '../dist/json.js';
 import { DeltaStore } from '../dist/delta-store.js';
 import { syncDeltaToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
 import {
@@ -103,6 +104,76 @@ test('partitions only by what every file shares', async (context) => {
   await syncIcebergToDelta(folder);
   assert.deepEqual((await openTable(folder)).metadata.partitionColumns, []);
   await assertSameRows(folder, folder, 10);
+});
+
+test('keeps expanded dates in Parquet while retaining portable identity partitions', async (context) => {
+  const folder = await temporaryFolder(context);
+  const schema = icebergSchema({ id: 'int', day: 'date', region: 'string' });
+  const source = await LocalTable.create(folder, schema, {
+    formatVersion: 2,
+    partitionSpec: partitionBy(schema, [identity('region'), identity('day')]),
+  });
+  const table = await source.append([
+    { id: 1, day: -719_162, region: 'eu' },
+    { id: 2, day: 2_932_896, region: 'eu' },
+    { id: 3, day: null, region: 'eu' },
+  ]);
+  await syncIcebergToDelta(folder);
+  const first = await openTable(folder);
+  assert.deepEqual(first.metadata.partitionColumns, ['region', 'day']);
+  assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+  await table.append([
+    { id: 4, day: 2_932_897, region: 'na' },
+    { id: 5, day: -2_147_483_648, region: 'na' },
+    { id: 6, day: 2_147_483_647, region: 'na' },
+  ]);
+  await syncIcebergToDelta(folder);
+  const delta = await openTable(folder);
+  assert.deepEqual(delta.metadata.partitionColumns, ['region']);
+  assert.ok(delta.files().every(({ partitionValues }) => !('day' in partitionValues)));
+  const rows = (await delta.read()).sort((a, b) => a.id - b.id);
+  assert.deepEqual(
+    rows.map(({ day }) => day),
+    ['0001-01-01', '9999-12-31', null, '+010000-01-01', '-5877641-06-23', '+5881580-07-11'],
+  );
+  assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+});
+
+test('refreshes expanded dates from an earlier mirror at the same snapshot', async (context) => {
+  const folder = await temporaryFolder(context);
+  const schema = icebergSchema({ id: 'int', day: 'date' });
+  const source = await LocalTable.create(folder, schema, {
+    formatVersion: 2,
+    partitionSpec: partitionBy(schema, [identity('day')]),
+  });
+  await source.append([{ id: 1, day: 2_147_483_647 }]);
+  await syncIcebergToDelta(folder);
+  // Reproduce an older log whose date partition exceeded the Date range.
+  const path = join(folder, '_delta_log', '00000000000000000000.json');
+  const lines = (await readFile(path, 'utf8')).trim().split('\n');
+  const old = lines.flatMap((line) => {
+    const action = JSON.parse(line);
+    if (action.txn?.appId === 'xtable.target.state') {
+      return [];
+    }
+    if (action.metaData) {
+      action.metaData.partitionColumns = ['day'];
+    } else if (action.add) {
+      action.add.partitionValues = { day: '0NaN-NaN-NaN' };
+    } else {
+      return [line];
+    }
+    return [JSON.stringify(action)];
+  });
+  await writeFile(path, old.join('\n') + '\n');
+  const preview = await syncIcebergToDelta(folder, { dryRun: true });
+  assert.deepEqual([preview.status, preview.version], ['updated', 0n]);
+  const synced = await syncIcebergToDelta(folder);
+  assert.deepEqual([synced.status, synced.version], ['updated', 1n]);
+  const delta = await openTable(folder);
+  assert.deepEqual(delta.metadata.partitionColumns, []);
+  assert.deepEqual(await delta.read(), [{ id: 1, day: '+5881580-07-11' }]);
+  assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
 });
 
 test('declares required columns', async (context) => {
@@ -482,3 +553,275 @@ test('rebuild preserves unreadable Delta targets and explains recovery', async (
   await syncIcebergToDelta(folder, { target });
   await assertSameRows(new FileStorage(target, { allowExternalFiles: true }), folder, 10);
 });
+
+test('a sync marker ahead of the Delta log leaves externally appended rows intact', async (context) => {
+  const folder = await temporaryFolder(context);
+  await (await newIceberg(folder)).append(numbers(0, 1));
+  await syncIcebergToDelta(folder);
+  await (await openTable(folder)).append(numbers(10, 11));
+  const commit = join(folder, '_delta_log', '00000000000000000001.json');
+  const contents = (await readFile(commit, 'utf8')).trimEnd();
+  await writeFile(
+    commit,
+    contents + '\n' + JSON.stringify({ txn: { appId: 'xtable.target.version', version: 9 } }) + '\n',
+  );
+  for (const dryRun of [true, false]) {
+    await assert.rejects(syncIcebergToDelta(folder, { dryRun }), rejectsWith('TARGET_CHANGED', /ahead/));
+  }
+  const after = await openTable(folder);
+  assert.equal(after.version, 1n);
+  assert.deepEqual((await after.read()).map((row) => row.id).sort(), [0n, 10n]);
+});
+
+test('a cycle of Iceberg replacements cannot stand in for a known sync', async () => {
+  const { assertOnlyRewritten } = await import('../dist/delta-to-iceberg/target.js');
+  const snapshots = [1n, 2n].map((id) => ({
+    'snapshot-id': id,
+    'parent-snapshot-id': 3n - id,
+    summary: { operation: 'replace' },
+  }));
+  const table = {
+    properties: () => ({ 'gc.enabled': 'false', 'xtable.target.snapshot-id': '3' }),
+    currentSnapshot: () => snapshots[0],
+    metadata: { snapshots },
+  };
+  assert.throws(() => assertOnlyRewritten(table, { name: 'mirror' }), rejectsWith('TARGET_CHANGED'));
+});
+
+for (const legacy of [false, true]) {
+  test(
+    'a matching transaction version from a different writer keeps external rows safe, legacy=' + legacy,
+    async (context) => {
+      const folder = await temporaryFolder(context);
+      const table = await (await newIceberg(folder)).append(numbers(0, 3));
+      await syncIcebergToDelta(folder);
+      if (legacy) {
+        const key = join(folder, '_delta_log', '00000000000000000000.json');
+        const lines = (await readFile(key, 'utf8')).trim().split('\n');
+        const previous = lines.filter((line) => JSON.parse(line).txn?.appId !== 'xtable.target.state');
+        assert.equal(previous.length, lines.length - 1);
+        await writeFile(key, previous.join('\n') + '\n');
+        assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+      }
+      await (
+        await openTable(folder)
+      ).append(numbers(50, 51), { transaction: { appId: 'xtable.target.version', version: 1 } });
+      await assert.rejects(syncIcebergToDelta(folder, { dryRun: true }), rejectsWith('TARGET_CHANGED'));
+      await table.append(numbers(3, 4));
+      await assert.rejects(syncIcebergToDelta(folder), rejectsWith('TARGET_CHANGED'));
+      const current = await openTable(folder);
+      assert.equal(current.version, 1n);
+      assert.deepEqual((await current.read()).map((row) => row.id).sort(), [0n, 1n, 2n, 50n]);
+    },
+  );
+}
+
+test('a rebuild that removes external rows tells streaming readers the data changed', async (context) => {
+  const folder = await temporaryFolder(context);
+  await (await newIceberg(folder)).append(numbers(0, 3));
+  await syncIcebergToDelta(folder);
+  await (await openTable(folder)).append(numbers(50, 51));
+  await syncIcebergToDelta(folder, { rebuild: true });
+  const log = await readFile(join(folder, '_delta_log', '00000000000000000002.json'), 'utf8');
+  const removed = log
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).remove)
+    .filter(Boolean);
+  assert.deepEqual(
+    removed.map((file) => file.dataChange),
+    [true],
+  );
+  await assertSameRows(folder, folder, 3);
+});
+
+test('a Delta checkpoint keeps the mirror markers after old commit JSON expires', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(0, 3));
+  await syncIcebergToDelta(folder);
+  await (await openTable(folder)).checkpoint();
+  await rename(join(folder, '_delta_log', '00000000000000000000.json'), join(folder, 'initial.json'));
+  assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+  await table.append(numbers(3, 4));
+  assert.equal((await syncIcebergToDelta(folder)).version, 1n);
+  await assertSameRows(folder, folder, 4);
+});
+
+for (const formatVersion of [2, 3]) {
+  test(
+    'a restored v' + formatVersion + ' schema with reused IDs refreshes Delta column names',
+    async (context) => {
+      const root = await temporaryFolder(context);
+      const folder = join(root, 'orders');
+      const metadata = join(folder, 'metadata');
+      const base = await (await newIceberg(folder, { formatVersion })).append(numbers(0, 3));
+      await cp(metadata, join(root, 'backup'), { recursive: true });
+      const previous = await base.updateSchema((schema) => schema.renameColumn('text', 'original'));
+      await syncIcebergToDelta(folder);
+      const before = await openTable(folder);
+      await rename(metadata, join(root, 'retired'));
+      await cp(join(root, 'backup'), metadata, { recursive: true });
+      const current = await (
+        await LocalTable.open(folder)
+      ).updateSchema((schema) => schema.renameColumn('text', 'restored'));
+      assert.equal(previous.uuid(), current.uuid());
+      assert.equal(previous.schema['schema-id'], current.schema['schema-id']);
+      assert.equal(previous.currentSnapshot()['snapshot-id'], current.currentSnapshot()['snapshot-id']);
+      const preview = await syncIcebergToDelta(folder, { dryRun: true });
+      assert.equal(preview.status, 'updated');
+      assert.equal(preview.schemaChanged, true);
+      assert.equal((await openTable(folder)).version, before.version);
+      const updated = await syncIcebergToDelta(folder);
+      assert.equal(updated.version, before.version + 1n);
+      assert.equal(updated.schemaChanged, true);
+      await assertSameRows(folder, folder, 3);
+      assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+    },
+  );
+}
+
+test('equivalent Iceberg name mappings keep the current Delta version', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(1, 4));
+  const key = 'schema.name-mapping.default';
+  const mapping = table.schema.fields.map(({ id, name }) => ({ 'field-id': id, names: [name] }));
+  const mapped = await table.updateProperties({ [key]: JSON.stringify(mapping) });
+  const first = await syncIcebergToDelta(folder);
+  const reordered = mapping.map(({ names, 'field-id': id }) => ({ names, 'field-id': id }));
+  await mapped.updateProperties({ [key]: JSON.stringify(reordered, null, 2) });
+  for (const dryRun of [true, false]) {
+    const result = await syncIcebergToDelta(folder, { dryRun });
+    assert.equal(result.status, 'up-to-date');
+    assert.equal(result.version, first.version);
+  }
+  assert.equal((await openTable(folder)).version, first.version);
+  await assertSameRows(folder, folder, 3);
+});
+
+test('Iceberg schema key order is independent of the Delta layout', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newIceberg(folder)).append(numbers(1, 4));
+  const first = await syncIcebergToDelta(folder);
+  const schemas = table.metadata.schemas.map((schema) => ({
+    ...schema,
+    fields: schema.fields.map((field) => Object.fromEntries(Object.entries(field).reverse())),
+  }));
+  await writeFile(new URL(table.metadataLocation), stringifyJson({ ...table.metadata, schemas }));
+  const retry = await syncIcebergToDelta(folder);
+  assert.equal(retry.status, 'up-to-date');
+  assert.equal(retry.version, first.version);
+  await assertSameRows(folder, folder, 3);
+});
+
+for (const formatVersion of [2, 3]) {
+  test(
+    'v' + formatVersion + ' publishes only consistent Iceberg statistics and retains adjacent fields',
+    async (context) => {
+      const root = await temporaryFolder(context),
+        folder = join(root, 'target');
+      const schema = icebergSchema({ id: 'long', name: 'string', cost: 'decimal(12,2)', day: 'date' });
+      const original = await (
+        await LocalTable.create(join(root, 'source'), schema, { formatVersion })
+      ).append([
+        { id: 2n, name: 'b', cost: '-5.60', day: -2 },
+        { id: 4n, name: 'd', cost: '-1.20', day: 1 },
+      ]);
+      const [{ file }] = await original.planFiles();
+      const path = join(folder, 'data.parquet');
+      const target = await LocalTable.create(folder, schema, { formatVersion });
+      await cp(new URL(file.path), path);
+      const lowerBounds = new Map(file.lowerBounds),
+        upperBounds = new Map(file.upperBounds);
+      for (const id of [3, 4]) {
+        lowerBounds.set(id, file.upperBounds.get(id));
+        upperBounds.set(id, file.lowerBounds.get(id));
+      }
+      await target.rowDelta(
+        {
+          addDataFiles: [
+            {
+              ...file,
+              path,
+              lowerBounds,
+              upperBounds,
+              nullCounts: new Map([
+                [1, 2n],
+                [2, 0n],
+                [3, 0n],
+                [4, 0n],
+              ]),
+            },
+          ],
+        },
+        { expectedSnapshotId: null, trustFileMetadata: true },
+      );
+      await syncIcebergToDelta(folder);
+      const delta = await openTable(folder);
+      assert.deepEqual(
+        (await delta.read({ where: 'id = 2' })).map((r) => r.name),
+        ['b'],
+      );
+      assert.deepEqual(JSON.parse(delta.files()[0].stats), {
+        numRecords: 2,
+        minValues: { name: 'b' },
+        maxValues: { name: 'd' },
+        nullCount: { name: 0 },
+      });
+      assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+    },
+  );
+  test(
+    'v' + formatVersion + ' refreshes corrected Iceberg bounds when a file returns between syncs',
+    async (context) => {
+      const root = await temporaryFolder(context),
+        folder = join(root, 'target');
+      const schema = icebergSchema({ id: 'long', name: 'string' });
+      const original = await (
+        await LocalTable.create(join(root, 'source'), schema, { formatVersion })
+      ).append([
+        { id: 2n, name: 'b' },
+        { id: 4n, name: 'd' },
+      ]);
+      const [{ file }] = await original.planFiles();
+      const path = join(folder, 'data.parquet');
+      const target = await LocalTable.create(folder, schema, { formatVersion });
+      await cp(new URL(file.path), path);
+      const saved = await target.rowDelta(
+        { addDataFiles: [{ ...file, path, lowerBounds: file.upperBounds }] },
+        { expectedSnapshotId: null, trustFileMetadata: true },
+      );
+      await syncIcebergToDelta(folder);
+      const removed = await saved.rowDelta(
+        { removeDataFiles: [(await saved.planFiles())[0].file.path] },
+        { trustFileMetadata: true },
+      );
+      const restored = await removed.rowDelta(
+        { addDataFiles: [{ ...file, path }] },
+        { trustFileMetadata: true },
+      );
+      await syncIcebergToDelta(folder, { dryRun: true });
+      const before = await openTable(folder);
+      assert.equal(before.version, 0n);
+      assert.equal(JSON.parse(before.files()[0].stats).minValues.id, 4);
+      await syncIcebergToDelta(folder);
+      const delta = await openTable(folder);
+      assert.deepEqual(
+        (await delta.read({ where: 'id = 2' })).map((r) => r.name),
+        ['b'],
+      );
+      const commit = async (version) =>
+        (await readFile(join(folder, '_delta_log', String(version).padStart(20, '0') + '.json'), 'utf8'))
+          .trim()
+          .split('\n')
+          .map((s) => JSON.parse(s))
+          .filter((a) => a.add);
+      const changes = await commit(1);
+      assert.equal(changes.length, 1);
+      assert.equal(changes[0].add.dataChange, false);
+      await restored.append([{ id: 9n, name: 'nine' }]);
+      await syncIcebergToDelta(folder);
+      assert.equal((await commit(2)).length, 1);
+      assert.equal((await syncIcebergToDelta(folder)).status, 'up-to-date');
+    },
+  );
+}

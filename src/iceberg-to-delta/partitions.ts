@@ -40,11 +40,43 @@ export function choosePartitionColumns(
       transform === 'identity' &&
       typeof field.type === 'string' &&
       partitionTypes.test(field.type) &&
-      // Delta cannot tell an empty string from null in a partition value.
-      values.every((file) => file.has(field.id) && file.get(field.id) !== '');
+      values.every((file) => {
+        const value = file.get(field.id);
+        // Empty strings look like null in Delta. Expanded years need a
+        // physical date column because readers disagree on their text.
+        return (
+          file.has(field.id) &&
+          value !== '' &&
+          (field.type !== 'date' || value === null || isPortableDate(value))
+        );
+      });
     return isUsable ? [field] : [];
   });
   return columns.length < table.schema.fields.length ? columns : [];
+}
+
+// Day counts for 0001-01-01 through 9999-12-31, inclusive.
+function isPortableDate(value: unknown): boolean {
+  return typeof value === 'number' && value >= -719_162 && value <= 2_932_896;
+}
+
+/** Check earlier mirrors for date partitions outside years 0001 through 9999. */
+export function hasExpandedDates(delta: DeltaTable): boolean {
+  if (delta.metadata.partitionColumns.length === 0) {
+    return false;
+  }
+  const names = delta.schema.fields
+    .filter(({ name, type }) => type === 'date' && delta.metadata.partitionColumns.includes(name))
+    .map(({ name, metadata }) => String(metadata['delta.columnMapping.physicalName'] ?? name));
+  return (
+    names.length > 0 &&
+    delta.files().some(({ partitionValues }) =>
+      names.some((key) => {
+        const value = partitionValues[key];
+        return value != null && !/^(?!0000)\d{4}-/.test(value);
+      }),
+    )
+  );
 }
 
 export function samePartitions(delta: DeltaTable, columns: readonly IcebergField[]): boolean {

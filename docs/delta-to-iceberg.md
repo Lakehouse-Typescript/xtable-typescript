@@ -42,13 +42,24 @@ Tables with column mapping and list or map columns need the IDs of the list and
 map entries in their Parquet files. Rewrite such a table with a writer that
 stores them, or without column mapping, to sync it.
 
+Delta files can carry extra physical columns. For name-based tables the
+mirror reserves their field IDs, so a new column starts with nulls in
+earlier files. ID-mapped tables follow the IDs in the Delta schema.
+The first sync of an earlier mirror checks the files once. Use
+`dryRun: true` to preview the check. If the preview reports a conflict
+with a published ID, preview a rebuild with `rebuild: true` as well.
+A compatible layout keeps the original Parquet data in place.
+
 ## Partitions
 
 Partition columns become identity partitions. Partition times such as
 `2024-01-02 03:04:05` have no time zone, and the sync reads them as UTC and adds
 a warning.
 
-Partition columns of type `date`, `string`, `integer` and `long` read the same in
+XTable preserves the full range of signed day counts and microsecond timestamps
+in identity partitions, including expanded years.
+
+Partition columns of type `string`, `integer` and `long` read the same in
 every engine. For `double` and `float` partition columns the sync adds a warning
 that recommends Spark, because PyIceberg 0.12 rounds doubles there and still
 shows deleted rows where the value is NaN.
@@ -71,6 +82,14 @@ warning. Set `historyRetentionMs` to choose an explicit retention period.
 After you move or copy the folder of a table, sync once with `rebuild`, because
 Iceberg metadata holds absolute locations.
 
+## Verify the mirror layout
+
+XTable records the Iceberg schema ID, partition spec ID and name mapping
+in `xtable.target.layout`. A change to any of these can affect the rows a
+reader sees at the same snapshot. If a sync returns `TARGET_CHANGED`,
+preserve the target edits and preview a rebuild with
+`{ rebuild: true, dryRun: true }`.
+
 ## Verify a restored Delta table
 
 Each sync records a fingerprint of the Delta source location, schema, reader
@@ -82,12 +101,26 @@ files, refreshes changed or unverified file metrics and reads the current
 deletion vectors again. Equivalent JSON and structured checkpoint statistics
 share the same fingerprint.
 
+A typed checkpoint can store a millisecond maximum for microsecond data.
+XTable includes the whole millisecond in the Iceberg upper bound, so filters
+still find rows near its end. Explicit microsecond statistics in the Delta
+log retain their precision.
+
+XTable checks the statistics of a retained Parquet file when a later Delta
+commit changes its add action. If bounds contradict each other or the null
+count, Iceberg can still scan the file and use the other columns for pruning.
+The first sync of an older mirror checks its stored file metrics once. Preview
+the refresh with `{ dryRun: true }`. Matching files keep their existing
+deletion vectors, and the next sync can return `up-to-date`.
+
 A backup can reuse the same table ID and version for different rows. When
 the saved version differs, XTable reports `TARGET_MISMATCH` and keeps the
 published mirror intact. Confirm the source location, then preview the
 replacement with `{ rebuild: true, dryRun: true }`. Use `{ rebuild: true }`
 to publish it, or choose a fresh target. Use the same one-time rebuild to
-upgrade a mirror created before XTable recorded fingerprints.
+upgrade a mirror created before XTable recorded fingerprints. An older
+mirror that combined millisecond and microsecond writers can also need
+this step after a checkpoint stores just the typed statistics.
 
 ## Rebuild a local mirror
 

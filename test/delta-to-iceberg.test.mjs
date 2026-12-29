@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { createTable, openTable } from 'delta-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { trimHistory } from '../dist/delta-to-iceberg/history.js';
-import { syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
+import { openMirrorPair, syncDeltaToIceberg, syncIcebergToDelta } from '../dist/index.js';
 import {
   assertSameRows,
   deltaColumns,
@@ -211,6 +211,117 @@ for (const formatVersion of [2, 3]) {
     await assertSameRows(folder, mirror(folder), 30);
   });
 }
+
+for (const formatVersion of [2, 3]) {
+  for (const stage of ['before', 'after']) {
+    test(`timestamp filters survive a typed checkpoint ${stage} the first v${formatVersion} sync`, async (context) => {
+      const folder = await temporaryFolder(context);
+      const schema = deltaSchema({
+        id: 'long',
+        at: 'timestamp',
+        local: 'timestamp_ntz',
+        precise: 'timestamp',
+      });
+      const source = await (
+        await createTable(folder, schema)
+      ).setProperties({
+        'delta.checkpoint.writeStatsAsJson': 'false',
+        'delta.checkpoint.writeStatsAsStruct': 'true',
+      });
+      const rows = [
+        { id: 1n, at: 1_234_567n, local: -1_234_567n, precise: 1_234_555n },
+        { id: 2n, at: 1_234_999n, local: -1_234_001n, precise: 1_234_567n },
+      ];
+      const current = await source.append(rows);
+      // delta-rs writes millisecond statistics for microsecond data.
+      await editCommit(folder, current.version, (action) => {
+        if (action.add) {
+          const stats = JSON.parse(action.add.stats);
+          for (const bounds of [stats.minValues, stats.maxValues]) {
+            for (const name of ['at', 'local']) {
+              bounds[name] = bounds[name].replace(/(\.\d{3})\d{3}/, '$1');
+            }
+          }
+          action.add.stats = JSON.stringify(stats);
+        }
+        return action;
+      });
+      if (stage === 'after') {
+        await syncDeltaToIceberg(folder, { formatVersion });
+      }
+      await (await openTable(folder)).checkpoint();
+      const [file] = (await openTable(folder)).files();
+      assert.equal(file.stats, undefined);
+      assert.equal(file.stats_parsed.maxValues.at, 1_234_000n);
+      assert.equal(file.stats_parsed.maxValues.local, -1_235_000n);
+      const status = stage === 'before' ? 'created' : 'up-to-date';
+      for (const dryRun of [true, false]) {
+        assert.equal((await syncDeltaToIceberg(folder, { dryRun, formatVersion })).status, status);
+      }
+      const iceberg = await LocalTable.open(mirror(folder));
+      const [task] = await iceberg.planFiles();
+      assert.equal(Buffer.from(task.file.upperBounds.get(4)).readBigInt64LE(), rows[1].precise);
+      assert.deepEqual(await Array.fromAsync(iceberg.scan()), rows);
+      for (const column of ['at', 'local']) {
+        const where = { op: 'eq', column, value: rows[1][column] };
+        assert.equal((await iceberg.planFiles({ where })).length, 1);
+        assert.deepEqual(await Array.fromAsync(iceberg.scan({ where })), [rows[1]]);
+      }
+      await openMirrorPair({ delta: folder, iceberg: mirror(folder) });
+      assert.equal((await syncDeltaToIceberg(folder, { formatVersion })).status, 'up-to-date');
+    });
+  }
+}
+
+test('rechecks older timestamp bounds once after a typed checkpoint', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (
+    await createTable(folder, deltaSchema({ at: 'timestamp' }))
+  ).setProperties({
+    'delta.checkpoint.writeStatsAsJson': 'false',
+    'delta.checkpoint.writeStatsAsStruct': 'true',
+  });
+  const current = await table.append([{ at: 1_234_000n }]);
+  await syncDeltaToIceberg(folder);
+  const before = await LocalTable.open(mirror(folder));
+  const [task] = await before.planFiles();
+  assert.equal(Buffer.from(task.file.upperBounds.get(1)).readBigInt64LE(), 1_234_000n);
+  await before.updateProperties({ 'xtable.target.metrics-version': '1' });
+  await current.checkpoint();
+  for (const dryRun of [true, false]) {
+    const result = await syncDeltaToIceberg(folder, { dryRun });
+    assert.deepEqual([result.status, result.filesAdded, result.filesRemoved], ['updated', 1, 1]);
+  }
+  const [refreshed] = await (await LocalTable.open(mirror(folder))).planFiles();
+  assert.equal(refreshed.file.path, task.file.path);
+  assert.equal(Buffer.from(refreshed.file.upperBounds.get(1)).readBigInt64LE(), 1_234_999n);
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+});
+
+test('recognizes a legacy rounded maximum only on an older mirror', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (
+    await createTable(folder, deltaSchema({ at: 'timestamp' }))
+  ).setProperties({
+    'delta.checkpoint.writeStatsAsJson': 'false',
+    'delta.checkpoint.writeStatsAsStruct': 'true',
+  });
+  const current = await table.append([{ at: 1_234_000n }, { at: 1_234_999n }]);
+  await syncDeltaToIceberg(folder);
+  await editCommit(folder, current.version, (action) => {
+    if (action.add) {
+      action.add.stats = action.add.stats.replace('.234999Z', '.234Z');
+    }
+    return action;
+  });
+  await (await openTable(folder)).checkpoint();
+  // The changed instant is significant for a current fingerprint.
+  await assert.rejects(syncDeltaToIceberg(folder), rejectsWith('TARGET_MISMATCH', /differs/));
+  // A v1 publication of .234 recorded the same maximum as .234999.
+  await (await LocalTable.open(mirror(folder))).updateProperties({ 'xtable.target.metrics-version': '1' });
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'updated');
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+});
 
 test('matches exact statistics across different JSON spellings and structured checkpoints', async (context) => {
   const folder = await temporaryFolder(context);
@@ -768,6 +879,30 @@ async function editCommit(folder, version, edit) {
   await writeFile(file, `${actions.map((action) => JSON.stringify(edit(action))).join('\n')}\n`);
 }
 
+test('keeps expanded date and timestamp partitions at both signed limits', async (context) => {
+  const folder = await temporaryFolder(context);
+  const schema = deltaSchema({ id: 'integer', day: 'date', at: 'timestamp', local: 'timestamp_ntz' });
+  const source = await createTable(folder, schema, { partitionBy: ['day', 'at', 'local'] });
+  const min = -(1n << 63n);
+  const max = (1n << 63n) - 1n;
+  await source.append([
+    { id: 1, day: '-5877641-06-23', at: min, local: max },
+    { id: 2, day: '+5881580-07-11', at: max, local: min },
+  ]);
+  assert.equal((await syncDeltaToIceberg(folder, { dryRun: true })).filesAdded, 2);
+  await syncDeltaToIceberg(folder);
+  const iceberg = await LocalTable.open(mirror(folder));
+  for (const row of [
+    { id: 1, day: -2_147_483_648, at: min, local: max },
+    { id: 2, day: 2_147_483_647, at: max, local: min },
+  ]) {
+    const where = { op: 'eq', column: 'day', value: row.day };
+    assert.equal((await iceberg.planFiles({ where })).length, 1);
+    assert.deepEqual(await Array.fromAsync(iceberg.scan({ where })), [row]);
+  }
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+});
+
 test('previews and writes validate the same typed partition values before creating the mirror', async (context) => {
   for (const [type, value, invalid] of [
     ['integer', 1980, '2025b'],
@@ -953,4 +1088,236 @@ test('an interrupted first sync never publishes an empty local mirror', async (c
     JSON.stringify(table.metadata, (_, value) => (typeof value === 'bigint' ? String(value) : value)),
     /\.xtable-/,
   );
+});
+
+test('a valid bitmap from a longer file cannot delete a row past the Parquet footer count', async (context) => {
+  const root = await temporaryFolder(context);
+  const donor = await (await newDelta(join(root, 'larger'))).append(numbers(0, 9));
+  const larger = await donor.delete({ where: (row) => row.id === 8n });
+  const [{ deletionVector }] = larger.files();
+  assert.equal(deletionVector.storageType, 'i');
+  for (const formatVersion of [2, 3]) {
+    const folder = join(root, 'delta' + formatVersion);
+    const base = await (await newDelta(folder)).append(numbers(0, 8));
+    const initial = await syncDeltaToIceberg(folder, { formatVersion });
+    const changed = await base.delete({ where: (row) => row.id === 1n });
+    await editCommit(folder, changed.version, (action) => {
+      if (action.add?.deletionVector) {
+        action.add.deletionVector = deletionVector;
+      }
+      return action;
+    });
+    for (const target of [mirror(folder), join(root, 'fresh' + formatVersion)]) {
+      for (const dryRun of [true, false]) {
+        await assert.rejects(
+          syncDeltaToIceberg(folder, { target, formatVersion, dryRun }),
+          rejectsWith('CORRUPT_DATA', /position 8 .*8 rows/),
+        );
+      }
+    }
+    assert.equal((await LocalTable.open(mirror(folder))).metadataLocation, initial.metadataLocation);
+    assert.equal((await readdir(root)).includes('fresh' + formatVersion), false);
+  }
+});
+
+test('rejects malformed inline lengths and bitmaps before creating a mirror', async (context) => {
+  const root = await temporaryFolder(context);
+  const folder = join(root, 'source');
+  const base = await (await newDelta(folder)).append(numbers(0, 26));
+  const changed = await base.delete({ where: (row) => row.id === 1n || row.id === 13n });
+  const [{ deletionVector: vector }] = changed.files();
+  const { sizeInBytes, pathOrInlineDv } = vector;
+  assert.equal(vector.storageType, 'i');
+  const target = join(root, 'iceberg');
+  for (const edit of [
+    { sizeInBytes: 1 },
+    { sizeInBytes: sizeInBytes + 8 },
+    { pathOrInlineDv: pathOrInlineDv + '00000' },
+    { pathOrInlineDv: pathOrInlineDv.slice(0, 5) },
+    { pathOrInlineDv: pathOrInlineDv.slice(0, 5) + '00000' + pathOrInlineDv.slice(10) },
+  ]) {
+    await editCommit(folder, changed.version, (action) => {
+      if (action.add?.deletionVector) {
+        action.add.deletionVector = { ...vector, ...edit };
+      }
+      return action;
+    });
+    for (const dryRun of [true, false]) {
+      await assert.rejects(syncDeltaToIceberg(folder, { target, dryRun }), {
+        name: 'XTableError',
+        code: 'CORRUPT_DATA',
+      });
+    }
+    assert.deepEqual(await readdir(root), ['source']);
+  }
+});
+
+for (const formatVersion of [2, 3]) {
+  test(
+    'a schema-only edit to the v' + formatVersion + ' mirror blocks reuse and leaves the edit available',
+    async (context) => {
+      const folder = await temporaryFolder(context);
+      const delta = await (await newDelta(folder)).append(numbers(0, 3));
+      const sync = (options = {}) => syncDeltaToIceberg(folder, { formatVersion, ...options });
+      await sync();
+      const target = mirror(folder);
+      const before = await LocalTable.open(target);
+      const changed = await before.updateSchema((schema) => schema.deleteColumn('text'));
+      assert.equal(changed.currentSnapshot()['snapshot-id'], before.currentSnapshot()['snapshot-id']);
+      for (const dryRun of [true, false]) {
+        await assert.rejects(sync({ dryRun }), rejectsWith('TARGET_CHANGED', /rebuild/));
+      }
+      await delta.append(numbers(3, 4));
+      await assert.rejects(sync(), rejectsWith('TARGET_CHANGED'));
+      assert.equal((await LocalTable.open(target)).metadataLocation, changed.metadataLocation);
+      await sync({ rebuild: true });
+      await assertSameRows(folder, target, 4);
+      assert.equal((await sync()).status, 'up-to-date');
+    },
+  );
+}
+
+test('a changed name mapping stops a sync at the same snapshot', async (context) => {
+  const folder = await temporaryFolder(context);
+  await (await newDelta(folder)).append(numbers(0, 3));
+  await syncDeltaToIceberg(folder);
+  const table = await LocalTable.open(mirror(folder));
+  await table.updateProperties({ 'schema.name-mapping.default': '[]' });
+  await assert.rejects(syncDeltaToIceberg(folder), rejectsWith('TARGET_CHANGED', /mapping/));
+});
+
+for (const formatVersion of [2, 3]) {
+  test(
+    'v' + formatVersion + ' keeps matching rows visible when Delta statistics contradict each other',
+    async (context) => {
+      const folder = await temporaryFolder(context);
+      const source = await createTable(
+        folder,
+        deltaSchema({ id: 'long', name: 'string', n: 'integer', price: 'decimal(12,2)' }),
+      );
+      const rows = [
+        { id: -15n, name: 'z', n: 1, price: '-5.60' },
+        { id: 25n, name: 'é', n: 2, price: '-1.20' },
+      ];
+      const table = await source.append(rows);
+      await editCommit(folder, table.version, (action) => {
+        if (action.add) {
+          const stats = JSON.parse(action.add.stats);
+          stats.minValues.id = 25;
+          stats.maxValues.id = -15;
+          stats.nullCount.n = 2;
+          stats.minValues.price = -1.2;
+          stats.maxValues.price = -5.6;
+          action.add.stats = JSON.stringify(stats);
+        }
+        return action;
+      });
+      await syncDeltaToIceberg(folder, { formatVersion });
+      const iceberg = await LocalTable.open(mirror(folder));
+      for (const [column, value] of [
+        ['id', -15n],
+        ['n', 1],
+        ['price', '-5.60'],
+      ]) {
+        const where = { column, op: 'eq', value };
+        const found = await Array.fromAsync(iceberg.scan({ where }));
+        assert.deepEqual(
+          found.map((row) => row.id),
+          [-15n],
+        );
+      }
+      const [{ file }] = await iceberg.planFiles();
+      assert.equal(file.lowerBounds.has(1), false);
+      assert.equal(file.nullCounts.has(3), false);
+      assert.equal(file.upperBounds.has(4), false);
+      assert.equal(Buffer.from(file.upperBounds.get(2)).toString(), 'é');
+      assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+    },
+  );
+
+  test(
+    'v' + formatVersion + ' refreshes corrected statistics on a retained Delta file with deletes',
+    async (context) => {
+      const folder = await temporaryFolder(context);
+      const table = await (await newDelta(folder)).append(numbers(1, 6));
+      const current = await table.delete({ where: (row) => row.id === 2n });
+      const [original] = current.files();
+      assert.ok(original.deletionVector);
+      const corrected = original.stats;
+      await editCommit(folder, current.version, (action) => {
+        if (action.add) {
+          const stats = JSON.parse(action.add.stats);
+          delete stats.minValues.id;
+          delete stats.nullCount.text;
+          action.add.stats = JSON.stringify(stats);
+        }
+        return action;
+      });
+      const options = { formatVersion };
+      await syncDeltaToIceberg(folder, options);
+      const initial = await LocalTable.open(mirror(folder));
+      const [{ file: prior }] = await initial.planFiles();
+      assert.equal(prior.lowerBounds.has(1), false);
+      const next = join(folder, '_delta_log', String(current.version + 1n).padStart(20, '0') + '.json');
+      await writeFile(
+        next,
+        JSON.stringify({ add: { ...original, stats: corrected, dataChange: false } }, (_, v) =>
+          typeof v === 'bigint' ? Number(v) : v,
+        ) + '\n',
+      );
+      for (const dryRun of [true, false]) {
+        const sync = await syncDeltaToIceberg(folder, { formatVersion, dryRun });
+        assert.deepEqual([sync.filesAdded, sync.filesRemoved], [1, 1]);
+      }
+      const target = await LocalTable.open(mirror(folder));
+      const [{ file }] = await target.planFiles();
+      assert.equal(file.path, prior.path);
+      assert.equal(Buffer.from(file.lowerBounds.get(1)).readBigInt64LE(), 1n);
+      assert.equal(file.nullCounts.get(3), 0n);
+      assert.deepEqual(
+        (await Array.fromAsync(target.scan())).map((row) => row.id),
+        [1n, 3n, 4n, 5n],
+      );
+      assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+    },
+  );
+}
+
+test('older mirrors verify metrics once and retain unchanged deletion vectors', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newDelta(folder)).append(numbers(1, 6));
+  await table.delete({ where: (row) => row.id === 2n });
+  const first = await syncDeltaToIceberg(folder);
+  const initial = await LocalTable.open(mirror(folder));
+  const prior = await initial.updateProperties({}, ['xtable.target.metrics-version']);
+  for (const dryRun of [true, false]) {
+    const action = await syncDeltaToIceberg(folder, { dryRun });
+    assert.equal(action.status, 'updated');
+    assert.deepEqual([action.filesAdded, action.filesRemoved, action.deletesUpdated], [0, 0, 0]);
+    assert.equal(action.snapshotId, first.snapshotId);
+    if (dryRun) {
+      assert.equal((await LocalTable.open(mirror(folder))).metadataLocation, prior.metadataLocation);
+    }
+  }
+  await assertSameRows(folder, mirror(folder), 4);
+  assert.equal((await syncDeltaToIceberg(folder)).status, 'up-to-date');
+});
+
+test('upgrading a mirror still verifies the original source statistics', async (context) => {
+  const folder = await temporaryFolder(context);
+  const table = await (await newDelta(folder)).append(numbers(1, 6));
+  await syncDeltaToIceberg(folder);
+  const prior = await (
+    await LocalTable.open(mirror(folder))
+  ).updateProperties({}, ['xtable.target.metrics-version']);
+  await editCommit(folder, table.version, (action) => {
+    if (action.add) {
+      const stats = JSON.parse(action.add.stats);
+      stats.minValues.id = 2;
+      action.add.stats = JSON.stringify(stats);
+    }
+    return action;
+  });
+  await assert.rejects(syncDeltaToIceberg(folder), rejectsWith('TARGET_MISMATCH', /differs/));
+  assert.equal((await LocalTable.open(mirror(folder))).metadataLocation, prior.metadataLocation);
 });

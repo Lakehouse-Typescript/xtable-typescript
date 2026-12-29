@@ -39,6 +39,26 @@ test('reads and writes dates', () => {
   }
 });
 
+test('checks expanded calendar boundaries and leap days after timezone conversion', () => {
+  for (const [text, value] of [
+    ['-5877641-06-23', -2_147_483_648],
+    ['-271821-04-19', -100_000_001],
+    ['+275760-09-14', 100_000_001],
+    ['+5881580-07-11', 2_147_483_647],
+  ]) {
+    assert.equal(parseDateDays(text), value);
+    assert.equal(formatDateDays(value), text);
+  }
+  assert.equal(formatDateDays(parseDateDays('+400000-02-29')), '+400000-02-29');
+  for (const text of ['-5877641-06-22', '+5881580-07-12', '+400100-02-29']) {
+    assert.equal(parseDateDays(text), undefined);
+  }
+  assert.equal(parseTimestampMicros('-290308-12-21T20:59:05.224192+01:00').micros, -(1n << 63n));
+  assert.equal(parseTimestampMicros('+294247-01-10T03:00:54.775807-01:00').micros, (1n << 63n) - 1n);
+  assert.equal(parseTimestampMicros('-290308-12-21T19:59:05.224191Z'), undefined);
+  assert.equal(parseTimestampMicros('+294247-01-10T04:00:54.775808Z'), undefined);
+});
+
 test('reads and writes times', () => {
   const second = 1_704_164_645n * 1_000_000n;
   const times = {
@@ -266,4 +286,153 @@ test('limits concurrent work and stops at the first failure', async () => {
   });
   await assert.rejects(failing, /stop/);
   assert.ok(started <= 8, String(started));
+});
+
+test('checks typed bounds for signed, widened, nested and exact values', async () => {
+  const { fileMetrics, sourceMetricsKey } = await import('../dist/delta-to-iceberg/metrics.js');
+  const fields = [
+    {
+      id: 1,
+      name: 'nested',
+      type: {
+        type: 'struct',
+        fields: [
+          { id: 2, name: 'wide', type: 'long' },
+          { id: 3, name: 'date', type: 'date' },
+          { id: 4, name: 'float', type: 'float' },
+          { id: 5, name: 'double', type: 'double' },
+          { id: 6, name: 'time', type: 'timestamp' },
+          { id: 7, name: 'word', type: 'string' },
+          { id: 8, name: 'money', type: 'decimal(32,2)' },
+          { id: 9, name: 'count', type: 'int' },
+        ],
+      },
+    },
+  ];
+  const names = new Map([[1, 'physical']]);
+  const tree = (values) => ({ physical: values });
+  const small = tree({
+    wide: 9007199254740993n,
+    date: '1969-12-31',
+    float: -4.5,
+    double: 1.75,
+    time: '1969-12-31T23:59:59.000000',
+    word: '\ue000',
+    money: '-9007199254740993.24',
+    count: -1,
+  });
+  const large = tree({
+    wide: 9007199254740994n,
+    date: '1970-01-01',
+    float: -3.5,
+    double: 1.85,
+    time: '1970-01-01T00:00:00.000000',
+    word: '𐀀',
+    money: '-9007199254740993.23',
+    count: 1,
+  });
+  const file = (minValues, maxValues) => ({ stats_parsed: { numRecords: 2, minValues, maxValues } });
+  const metrics = (min, max) => fileMetrics(file(min, max), 2n, fields, names, new Set());
+  const valid = metrics(small, large);
+  assert.deepEqual([...valid.lowerBounds.keys()], [2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(metrics(large, small), {});
+  const key = sourceMetricsKey({ fields, partitionFields: [], storageNames: names });
+  for (const values of [
+    { wide: 9007199254740993n },
+    { money: '-9007199254740993.24' },
+    { float: -3.5, double: 2.5 },
+  ]) {
+    const item = file(tree(values), tree(values));
+    const stats = stringifyJson(item.stats_parsed).replaceAll(
+      '"-9007199254740993.24"',
+      '-9007199254740993.24',
+    );
+    assert.equal(key({ stats }), key(item));
+  }
+  assert.notEqual(
+    key({ stats: '{"minValues":{"physical":{"wide":9007199254740993}}}' }),
+    key({ stats: '{"minValues":{"physical":{"wide":9007199254740992}}}' }),
+  );
+});
+
+test('Delta statistics preserve nested physical names and compare widened numeric bounds in their original widths', async () => {
+  const { fileStatistics } = await import('../dist/iceberg-to-delta/statistics.js');
+  const int = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeInt32LE(n);
+    return b;
+  };
+  const long = (n) => {
+    const b = Buffer.alloc(8);
+    b.writeBigInt64LE(n);
+    return b;
+  };
+  const float = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeFloatLE(n);
+    return b;
+  };
+  const dbl = (n) => {
+    const b = Buffer.alloc(8);
+    b.writeDoubleLE(n);
+    return b;
+  };
+  const fields = [
+    {
+      id: 1,
+      name: 'a',
+      type: {
+        type: 'struct',
+        fields: [
+          { id: 2, name: 'id', type: 'long' },
+          { id: 3, name: 'price', type: 'double' },
+          { id: 4, name: 'count', type: 'long' },
+          { id: 5, name: 'bad', type: 'double' },
+          { id: 6, name: 'huge', type: 'long' },
+          { id: 7, name: 'nan', type: 'double' },
+        ],
+      },
+    },
+  ];
+  const names = new Map([
+    [1, '__proto__'],
+    [2, 'constructor'],
+  ]);
+  const file = {
+    recordCount: 4n,
+    lowerBounds: new Map([
+      [2, int(-3)],
+      [3, float(-1.5)],
+      [4, long(5n)],
+      [5, dbl(-0.5)],
+      [6, long(9007199254740993n)],
+      [7, dbl(2)],
+    ]),
+    upperBounds: new Map([
+      [2, long(9n)],
+      [3, dbl(4.5)],
+      [4, int(-2)],
+      [5, float(-1.5)],
+      [7, dbl(4)],
+    ]),
+    nanCounts: new Map([
+      [3, 0n],
+      [5, 0n],
+      [7, 1n],
+    ]),
+    nullCounts: new Map([
+      [2, 0n],
+      [3, 1n],
+      [4, 0n],
+      [5, 1n],
+      [7, 3n],
+    ]),
+  };
+  const text = fileStatistics(file, fields, names, true);
+  assert.match(text, /"huge":9007199254740993/);
+  const stats = JSON.parse(text);
+  assert.deepEqual(Object.keys(stats.minValues.__proto__), ['constructor', 'price', 'huge']);
+  assert.deepEqual(stats.maxValues.__proto__, { constructor: 9, price: 4.5 });
+  assert.deepEqual(stats.nullCount.__proto__, { constructor: 0, price: 1 });
+  assert.equal(stats.tightBounds, false);
 });

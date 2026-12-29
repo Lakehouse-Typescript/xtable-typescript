@@ -1,12 +1,24 @@
 import type { IcebergField } from '../iceberg-schema.js';
 import type { FileScanTask } from 'iceberg-typescript/table';
-import { decodeBound } from '../bounds.js';
-import { stringifyJson } from '../json.js';
+import { decodeBound, invertedBounds } from '../bounds.js';
+import { rawNumber } from '../json.js';
 
 type DataFile = FileScanTask['file'];
-
-/** Values by the name of a column, nested for the fields of a struct. */
 type StatisticTree = Record<string, unknown>;
+
+// JSON has an exact representation for every integer, including unsigned counts.
+function jsonValue(value: unknown) {
+  if (typeof value !== 'bigint') {
+    return value;
+  }
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : rawNumber(String(value));
+}
+
+function invalidCounts(rows: bigint, nulls = 0n, nans = 0n, hasBounds: boolean): boolean {
+  const absent = nulls + nans;
+  return nulls < 0n || nans < 0n || absent > rows || (absent === rows && hasBounds);
+}
 
 /** Turns the column metrics of an Iceberg data file into Delta statistics. */
 export function fileStatistics(
@@ -16,36 +28,70 @@ export function fileStatistics(
   hasDeletedRows: boolean,
 ): string {
   const { recordCount, lowerBounds, upperBounds, nullCounts, nanCounts } = file;
-  const bound = ({ id, type }: IcebergField, side: 'lower' | 'upper'): unknown => {
-    const bytes = (side === 'lower' ? lowerBounds : upperBounds)?.get(id);
-    // Delta readers sort NaN last, and Iceberg leaves it out of the upper bound.
-    const hidesNaN = side === 'upper' && isFloating(type) && nanCounts?.get(id) !== 0n;
-    return bytes && typeof type === 'string' && !hidesNaN ? decodeBound(type, bytes, side) : undefined;
-  };
-  const collect = (
-    level: readonly IcebergField[],
-    valueOf: (field: IcebergField) => unknown,
-  ): StatisticTree | undefined => {
-    const tree = Object.fromEntries(
-      level.flatMap((field) => {
-        const { id, name, type } = field;
-        const isStruct = typeof type === 'object' && type.type === 'struct';
-        const value = isStruct ? collect(type.fields, valueOf) : valueOf(field);
-        return value === undefined ? [] : [[names.get(id) ?? name, value]];
-      }),
-    );
-    return Object.keys(tree).length > 0 ? tree : undefined;
-  };
-  return stringifyJson({
-    numRecords: recordCount,
-    minValues: collect(fields, (field) => bound(field, 'lower')) ?? {},
-    maxValues: collect(fields, (field) => bound(field, 'upper')) ?? {},
-    nullCount: collect(fields, ({ id }) => nullCounts?.get(id)) ?? {},
-    // The bounds still count the deleted rows.
+  function addColumn(
+    id: number,
+    key: string,
+    type: IcebergField['type'],
+    minValues: StatisticTree,
+    maxValues: StatisticTree,
+    nullCount: StatisticTree,
+  ) {
+    const nulls = nullCounts?.get(id);
+    const floating = type === 'float' || type === 'double';
+    const nans = floating ? nanCounts?.get(id) : 0n;
+
+    const lower = lowerBounds?.get(id);
+    const upper = upperBounds?.get(id);
+    if (invalidCounts(recordCount, nulls, nans, Boolean(lower || upper))) {
+      return;
+    }
+    if (typeof type === 'string') {
+      const min = lower && decodeBound(type, lower, 'lower');
+      const max = upper && decodeBound(type, upper, 'upper');
+      if (lower && upper && min !== undefined && max !== undefined && invertedBounds(type, lower, upper)) {
+        return;
+      }
+      if (min !== undefined) {
+        minValues[key] = jsonValue(min);
+      }
+      // Delta sorts NaNs last. Iceberg excludes them from its upper bound.
+      if (max !== undefined && nans === 0n) {
+        maxValues[key] = jsonValue(max);
+      }
+    }
+    if (nulls !== undefined) {
+      nullCount[key] = jsonValue(nulls);
+    }
+  }
+
+  // Check all three metrics together so invalid counts cannot hide matching
+  // rows. Keep usable siblings and their physical names, including __proto__.
+  function collect(level: readonly IcebergField[]) {
+    const minValues: StatisticTree = Object.create(null);
+    const maxValues: StatisticTree = Object.create(null);
+    const nullCount: StatisticTree = Object.create(null);
+    for (const { id, name, type } of level) {
+      const key = names.get(id) ?? name;
+      if (typeof type === 'object' && type.type === 'struct') {
+        const nested = collect(type.fields);
+        if (Object.keys(nested.minValues).length) {
+          minValues[key] = nested.minValues;
+        }
+        if (Object.keys(nested.maxValues).length) {
+          maxValues[key] = nested.maxValues;
+        }
+        if (Object.keys(nested.nullCount).length) {
+          nullCount[key] = nested.nullCount;
+        }
+        continue;
+      }
+      addColumn(id, key, type, minValues, maxValues, nullCount);
+    }
+    return { minValues, maxValues, nullCount };
+  }
+  return JSON.stringify({
+    numRecords: jsonValue(recordCount),
+    ...collect(fields),
     ...(hasDeletedRows && { tightBounds: false }),
   });
-}
-
-function isFloating(type: IcebergField['type']): boolean {
-  return type === 'float' || type === 'double';
 }

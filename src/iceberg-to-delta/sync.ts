@@ -19,6 +19,7 @@ import { readDeletedRows, writeVectors } from './deletes.js';
 import { hasCurrentDeletes, listLiveFiles, planLayout } from './files.js';
 import { deltaSchema } from './layout.js';
 import { maintainLog } from './maintenance.js';
+import { hasExpandedDates } from './partitions.js';
 import {
   assertOnlyRewritten,
   assertSameSource,
@@ -104,7 +105,7 @@ class IcebergToDeltaSync {
     if (delta && state && !rebuild) {
       assertSameSource(table, state, target);
       await assertOnlyRewritten(delta, state, target);
-      if (isUpToDate(table, delta, state)) {
+      if (isUpToDate(table, delta, state) && !hasExpandedDates(delta)) {
         const warnings = dryRun ? [] : await maintainLog(target, delta.version, this.settings, delta);
         return { ...result('up-to-date', table, delta.version), warnings };
       }
@@ -228,7 +229,7 @@ class IcebergToDeltaSync {
     let bytes: Buffer | undefined;
     try {
       this.settings.signal?.throwIfAborted();
-      const dataChange = !onlyRewritten(table, state?.snapshotId);
+      const dataChange = this.settings.rebuild || !onlyRewritten(table, state?.snapshotId);
       const actions = commitActions({ table, delta, version, plan, vectors, dataChange });
       bytes = Buffer.from(actions.map((action) => `${stringifyJson(action)}\n`).join(''));
       await target.create(commitKey(version), bytes);
@@ -286,10 +287,14 @@ function isUpToDate(table: IcebergTable, delta: DeltaTable, state: MirrorState):
 function onlyRewritten(table: IcebergTable, synced: bigint | undefined): boolean {
   const snapshots = new Map(table.metadata.snapshots?.map((snapshot) => [snapshot['snapshot-id'], snapshot]));
   let snapshot = table.currentSnapshot();
+  let remaining = snapshots.size;
   while (snapshot && snapshot['snapshot-id'] !== synced) {
     const parent = snapshot['parent-snapshot-id'];
     if (snapshot.summary?.operation !== 'replace' || parent === undefined || parent === null) {
       return false;
+    }
+    if (remaining-- === 0) {
+      throw new XTableError('CORRUPT_DATA', 'Cycle in the Iceberg snapshot history');
     }
     snapshot = snapshots.get(parent);
   }

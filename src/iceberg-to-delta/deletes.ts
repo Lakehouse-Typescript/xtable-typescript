@@ -4,11 +4,10 @@ import { encodeDeletionVector } from 'iceberg-typescript/puffin';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { vectorPath, vectorReference } from '../binary.js';
-import { mapConcurrent } from '../concurrency.js';
-import { readIcebergVector } from '../deletion-vectors.js';
+import { readIcebergVectors } from '../deletion-vectors.js';
 import type { DeletedRows } from '../deletion-vectors.js';
 import type { DeltaStore } from '../delta-store.js';
-import { defined } from '../errors.js';
+import { XTableError, defined } from '../errors.js';
 
 export type DeletionVector = NonNullable<AddFile['deletionVector']>;
 
@@ -25,8 +24,24 @@ export function deletesKey({ deletes }: Pick<FileScanTask, 'deletes'>): string |
   if (deletes.length === 0) {
     return;
   }
-  const names = deletes.map(({ file }) => `${file.path}#${file.contentOffset ?? ''}`).sort();
-  return createHash('sha256').update(names.join('\n')).digest('base64url').slice(0, 27);
+  // Bind the cache entry to the interpretation of each immutable delete file.
+  // JSON tuples preserve boundaries even when a path contains a newline or '#'.
+  const names = deletes
+    .map(({ file }) =>
+      JSON.stringify([
+        file.path,
+        file.format,
+        file.content,
+        file.fileSize?.toString(),
+        file.recordCount?.toString(),
+        file.contentOffset?.toString(),
+        file.contentSize?.toString(),
+        file.referencedDataFile,
+        file.equalityIds?.toSorted((a, b) => a - b),
+      ]),
+    )
+    .sort();
+  return createHash('sha256').update(JSON.stringify(names)).digest('base64url').slice(0, 27);
 }
 
 export interface DeleteReadOptions {
@@ -41,55 +56,84 @@ export async function readDeletedRows(
   tasks: readonly FileScanTask[],
   options: DeleteReadOptions,
 ): Promise<ReadonlyMap<string, DeletedRows>> {
+  const { concurrency, signal } = options;
+  signal?.throwIfAborted();
   const isVector = ({ deletes: [first, ...others] }: FileScanTask): boolean =>
     first?.file.format === 'PUFFIN' && others.length === 0;
-  const vectors = await mapConcurrent(
-    tasks.filter(isVector),
-    options.concurrency,
-    async ({ file, deletes }) => {
-      const vector = defined(deletes[0], 'deletion vector').file;
-      return [file.path, await readIcebergVector(vector, options.io, options.signal)] as const;
-    },
-  );
-  const scanned = await scanDeletedRows(
-    table,
-    tasks.filter((task) => !isVector(task)),
-    options.signal,
-  );
-  return new Map([...vectors, ...scanned]);
+  const result = await readIcebergVectors(tasks.filter(isVector), options.io, concurrency, signal);
+  signal?.throwIfAborted();
+  const scans = tasks.filter((task) => !isVector(task));
+  // Share delete readers within a group and release its row masks before starting the next one.
+  for (let start = 0; start < scans.length; start += concurrency) {
+    signal?.throwIfAborted();
+    await scanDeletedRows(table, scans.slice(start, start + concurrency), result, signal);
+  }
+  return result;
+}
+
+interface KeptRows {
+  readonly count: number;
+  readonly bits: Uint8Array;
+}
+
+function rowMask({ path, recordCount }: FileScanTask['file']): KeptRows {
+  const count = Number(recordCount);
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new XTableError('CORRUPT_DATA', `Invalid record count for ${path}: ${recordCount}`);
+  }
+  return { count, bits: new Uint8Array(Math.ceil(count / 8)) };
 }
 
 /** Finds rows that position and equality deletes remove: the ones that a scan leaves out. */
 async function scanDeletedRows(
   table: IcebergTable,
   tasks: readonly FileScanTask[],
+  result: Map<string, DeletedRows>,
   signal: AbortSignal | undefined,
-): Promise<[string, DeletedRows][]> {
-  if (tasks.length === 0) {
-    return [];
-  }
-  const kept = new Map(tasks.map(({ file }) => [file.path, new Uint8Array(Number(file.recordCount))]));
+): Promise<void> {
+  const kept = new Map(tasks.map(({ file }) => [file.path, rowMask(file)] as const));
   for await (const { rowCount, columns } of table.scanColumns(
     { columns: ['_file', '_pos'], ...(signal && { signal }) },
     tasks,
   )) {
+    signal?.throwIfAborted();
     const files = columns['_file'] ?? [];
     const positions = columns['_pos'] ?? [];
     for (let row = 0; row < rowCount; row++) {
-      const rows = defined(kept.get(String(files[row])), 'scanned data file');
-      rows[Number(positions[row])] = 1;
+      const path = String(files[row]);
+      const { count, bits } = defined(kept.get(path), 'scanned data file');
+      const position = Number(defined(positions[row], 'scanned row position'));
+      if (!Number.isSafeInteger(position) || position < 0 || position >= count) {
+        throw new XTableError('CORRUPT_DATA', `Invalid row position for ${path}: ${position}`);
+      }
+      // The byte index can exceed the range of a 32-bit shift.
+      const index = Math.floor(position / 8);
+      const previous = bits[index] ?? 0;
+      const mask = 1 << (position % 8);
+      if (previous & mask) {
+        throw new XTableError('CORRUPT_DATA', `Duplicate row position for ${path}: ${position}`);
+      }
+      bits[index] = previous | mask;
     }
   }
-  return Array.from(kept, ([path, rows]) => {
+  for (const [path, rows] of kept) {
+    signal?.throwIfAborted();
     const { bytes, cardinality } = encodeDeletionVector(deletedPositions(rows));
-    return [path, { frame: bytes, count: cardinality }];
-  });
+    result.set(path, { frame: bytes, count: cardinality });
+  }
 }
 
-function* deletedPositions(kept: Uint8Array): Generator<bigint, void, unknown> {
-  for (const [position, isKept] of kept.entries()) {
-    if (isKept === 0) {
-      yield BigInt(position);
+function* deletedPositions({ count, bits }: KeptRows): Generator<bigint, void, unknown> {
+  for (let index = 0; index < bits.length; index++) {
+    const byte = bits[index] ?? 0;
+    if (byte === 0xff) {
+      continue;
+    }
+    const start = index * 8;
+    for (let bit = 0; bit < 8 && start + bit < count; bit++) {
+      if ((byte & (1 << bit)) === 0) {
+        yield BigInt(start + bit);
+      }
     }
   }
 }

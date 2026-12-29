@@ -12,7 +12,13 @@ import { RestCatalog } from 'iceberg-typescript/rest';
 import { createIcebergRestHandler } from 'iceberg-typescript/server';
 import { localFileIO } from 'iceberg-typescript/storage';
 import { IcebergTable } from 'iceberg-typescript/table';
-import { syncDeltaToIceberg, syncHudiToIceberg, syncIcebergToDelta, XTableError } from '../dist/index.js';
+import {
+  openMirrorPair,
+  syncDeltaToIceberg,
+  syncHudiToIceberg,
+  syncIcebergToDelta,
+  XTableError,
+} from '../dist/index.js';
 import {
   deltaSchema,
   icebergColumns,
@@ -347,6 +353,17 @@ test('the command works with a REST catalog', async (context) => {
   const toIceberg = ['delta-to-iceberg', folder, '--rest', url, '--target', 'sales.orders'];
   assert.deepEqual(await runCli(toIceberg), { code: 0, out: 'Created, 1 file added\n', error: '' });
   assert.equal((await runCli(toIceberg)).out, 'Up to date\n');
+  const matched = await runCli(['match', folder, 'sales.orders', '--rest', url, '--json']);
+  assert.equal(matched.code, 0, matched.error);
+  assert.deepEqual(
+    JSON.parse(matched.out),
+    (
+      await openMirrorPair({
+        delta: folder,
+        iceberg: { catalog: rest, table: { namespace: ['sales'], name: 'orders' } },
+      })
+    ).pin,
+  );
   assert.equal((await rowsOf(await rest.loadTable({ namespace: ['sales'], name: 'orders' }))).length, 4);
 
   const table = { namespace: ['sales'], name: 'events' };
@@ -461,4 +478,82 @@ test('the Hudi CLI previews and publishes a named REST table', async (t) => {
   assert.equal(JSON.parse(result.out).sourceInstant, source.instant);
   const mirror = await rest.loadTable({ namespace: ['sales'], name: 'shipments' });
   assert.deepEqual(await rowsOf(mirror), await rowsOf(source));
+});
+
+test('REST catalogs can reserve staging for managed tables and register external mirrors', async (context) => {
+  const root = await temporaryFolder(context);
+  const { rest: catalog } = await startCatalogs(context, root);
+  const table = { namespace: ['sales'], name: 'external' };
+  const folder = join(root, 'sales', table.name);
+  const current = await (await newDelta(folder)).append(numbers(0, 4));
+  const unsupported = Object.assign(new Error('Only managed tables can be staged'), {
+    icebergCode: 'UNSUPPORTED_FEATURE',
+  });
+  context.mock.method(catalog, 'createTransaction', async () => {
+    throw unsupported;
+  });
+  const register = context.mock.method(catalog, 'registerTable');
+  const target = { catalog, table };
+  const result = await syncDeltaToIceberg(folder, { target });
+  assert.equal(result.status, 'created');
+  assert.equal(register.mock.callCount(), 1);
+  assert.deepEqual(await rowsOf(await catalog.loadTable(table)), await rowsOf(current));
+  await current.append(numbers(4, 5));
+  assert.equal((await syncDeltaToIceberg(folder, { target })).status, 'updated');
+  assert.equal(register.mock.callCount(), 1);
+});
+
+test('a REST failure after entering the staged callback never retries as registration', async (context) => {
+  const root = await temporaryFolder(context);
+  const { rest: catalog } = await startCatalogs(context, root);
+  const table = { namespace: ['sales'], name: 'interrupted' };
+  const folder = join(root, 'sales', table.name);
+  await (await newDelta(folder)).append(numbers(0, 4));
+  const unsupported = Object.assign(new Error('Interrupted staged write'), {
+    icebergCode: 'UNSUPPORTED_FEATURE',
+  });
+  context.mock.method(catalog, 'createTransaction', async (_id, _definition, work) => {
+    await work({
+      get table() {
+        throw unsupported;
+      },
+    });
+  });
+  const register = context.mock.method(catalog, 'registerTable');
+  await assert.rejects(syncDeltaToIceberg(folder, { target: { catalog, table } }), (e) => e === unsupported);
+  assert.equal(register.mock.callCount(), 0);
+});
+
+test('a saved pin reads one historical metadata file even across many syncs', async (context) => {
+  const root = await temporaryFolder(context);
+  const { rest: catalog } = await startCatalogs(context, root);
+  const table = { namespace: ['sales'], name: 'history' };
+  const delta = join(root, 'sales', table.name);
+  const reads = [];
+  const io = {
+    ...localFileIO,
+    async read(path, signal) {
+      reads.push(path);
+      return localFileIO.read(path, signal);
+    },
+  };
+  const iceberg = { catalog, table, io };
+  let source = await (await newDelta(delta)).append(numbers(0, 1));
+  await syncDeltaToIceberg(delta, { target: iceberg });
+  const { pin } = await openMirrorPair({ delta, iceberg });
+  for (let i = 1; i < 7; i++) {
+    source = await source.append(numbers(i, i + 1));
+    await syncDeltaToIceberg(delta, { target: iceberg });
+  }
+  const head = await catalog.loadTable(table);
+  reads.length = 0;
+  const replay = await openMirrorPair({ delta, iceberg, pin });
+  assert.deepEqual(replay.pin, pin);
+  assert.deepEqual(reads, [head.metadataLocation, pin.icebergMetadataLocation]);
+  reads.length = 0;
+  await assert.rejects(
+    openMirrorPair({ delta, iceberg, pin: { ...pin, icebergMetadataLocation: 'file:///elsewhere.json' } }),
+    rejectsWith('VERSION_UNAVAILABLE'),
+  );
+  assert.deepEqual(reads, [head.metadataLocation]);
 });

@@ -48,8 +48,13 @@ test('reads the schema and row count of a footer', async () => {
 
 test('reads a footer that is longer than the first read', async () => {
   const columns = Array.from({ length: 20 }, (_, index) => ({ name: `c${index}`, type: 'INT64' }));
-  const { footer, reads } = await footerOf(parquetFile(columns, { rows: 7, padding: 100_000 }));
-  assert.equal(reads.length, 2);
+  const bytes = parquetFile(columns, { rows: 7, padding: 100_000 });
+  const { footer, reads } = await footerOf(bytes);
+  const start = bytes.length - 65536;
+  assert.deepEqual(reads, [
+    [start, 65536],
+    [4, start - 4],
+  ]);
   assert.deepEqual([footer.columns.length, footer.rows, footer.hasIds], [20, 7n, false]);
 });
 
@@ -163,6 +168,11 @@ test('compares names and field IDs of a Delta file', async () => {
   await assert.rejects(check('long', { ...column, id: 9 }), rejectsWith('UNREADABLE_FILE', /field ID 9/));
   await assert.rejects(check('long', { ...column, name: 'C' }), rejectsWith('UNREADABLE_FILE', /spells/));
   await check('long', { ...column, name: 'other', id: 1 }, { match: 'id' });
+  await assert.rejects(
+    check('long', column, { match: 'id' }),
+    rejectsWith('UNREADABLE_FILE', /Parquet field ID/),
+  );
+  await check('long', { ...column, name: 'other' }, { match: 'id' });
 });
 
 test('finds the columns of an Iceberg file by ID or by name mapping', async () => {
@@ -247,4 +257,48 @@ test('matches aliases in file order and checks physical names on wide files', as
     rejectsWith('UNREADABLE_FILE', /field ID 64/),
   );
   checkReadable(identified.footer, 'new.parquet', { ...schema, match: 'id' });
+});
+
+test('checks both read lengths before decoding a wide footer', async () => {
+  const data = parquetFile([{ name: 'value', type: 'INT32' }], { padding: 100_000 });
+  for (const broken of [1, 2]) {
+    let call = 0;
+    const read = async (offset, length) =>
+      data.subarray(offset, offset + length - (++call === broken ? 1 : 0));
+    await assert.rejects(
+      readFooter(read, data.length, 'wide.parquet'),
+      rejectsWith('UNREADABLE_FILE', /wide.parquet/),
+    );
+  }
+  for (const size of [NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 13.5]) {
+    await assert.rejects(
+      readFooter(() => assert.fail('unexpected read'), size, 'invalid.parquet'),
+      rejectsWith('UNREADABLE_FILE'),
+    );
+  }
+});
+
+test('rejects negative row counts and unused schema elements', async () => {
+  for (const options of [{ rows: -1 }, { rootChildren: 0 }, { rootChildren: -1 }, { rootChildren: 2 }]) {
+    const bad = parquetFile([{ name: 'value', type: 'INT64' }], options);
+    await assert.rejects(footerOf(bad), rejectsWith('UNREADABLE_FILE'));
+  }
+});
+
+test('the Thrift row count may precede the schema', async () => {
+  const data = parquetFile([{ name: 'id', type: 'INT64' }], { rows: 5 });
+  // Keep the version field, put field 3 next, then name field 2 explicitly.
+  const rows = data.length - 8 - 5;
+  assert.deepEqual([...data.subarray(rows, rows + 2)], [0x16, 10]);
+  const footer = Buffer.concat([
+    data.subarray(4, 6),
+    Buffer.of(0x26, 10, 0x09, 4),
+    data.subarray(7, rows),
+    Buffer.of(0),
+  ]);
+  const trailer = Buffer.from(data.subarray(-8));
+  trailer.writeUInt32LE(footer.length);
+  const parsed = await footerOf(Buffer.concat([data.subarray(0, 4), footer, trailer]));
+  assert.equal(parsed.footer.rows, 5n);
+  assert.equal(parsed.footer.columns[0].name, 'id');
 });

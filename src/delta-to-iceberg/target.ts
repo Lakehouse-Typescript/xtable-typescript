@@ -6,7 +6,8 @@ import { XTableError } from '../errors.js';
 import type { IcebergStore } from '../iceberg-store.js';
 import { storageKey } from '../locations.js';
 import { sourceFormatProperty } from '../origin.js';
-import { sourceMetricsKey } from './metrics.js';
+import { nameMappingProperty } from '../name-mapping.js';
+import { sourceMetricsKey, type FingerprintMode } from './metrics.js';
 import { planSchema } from './schema.js';
 import { vectorKey } from './vectors.js';
 
@@ -16,7 +17,13 @@ const properties = {
   sourceVersion: 'xtable.source.version',
   fingerprint: 'xtable.source.fingerprint',
   snapshotId: 'xtable.target.snapshot-id',
+  layout: 'xtable.target.layout',
+  metricsVersion: 'xtable.target.metrics-version',
+  reservedIds: 'xtable.target.reserved-field-ids',
 } as const;
+
+// Version 2 includes conservative timestamp maxima from typed checkpoints.
+const metricsVersion = '2';
 
 /** What the last sync recorded in the Iceberg table. */
 export interface TargetState {
@@ -26,6 +33,10 @@ export interface TargetState {
   readonly fingerprint: string | undefined;
   /** Maintenance rewrote files after the last sync without changing rows. */
   readonly rewritten: boolean;
+  /** Whether file metrics follow the current pruning rules. */
+  readonly metricsVerified: boolean;
+  /** Extra physical IDs in files checked at the mirrored source version. */
+  readonly reservedIds: ReadonlySet<number> | undefined;
 }
 
 export function creationProperties(delta: DeltaTable): Record<string, string> {
@@ -38,17 +49,33 @@ export function creationProperties(delta: DeltaTable): Record<string, string> {
   };
 }
 
+// Schema, partition and name-mapping changes can leave the snapshot untouched.
+function targetLayout(table: IcebergTable<string | undefined>): string {
+  const mapping = table.properties()[nameMappingProperty] ?? '';
+  return JSON.stringify([
+    table.metadata['current-schema-id'],
+    table.spec()['spec-id'],
+    createHash('sha256').update(mapping).digest('base64url'),
+  ]);
+}
+
 export function syncProperties(
   delta: DeltaTable,
   table: IcebergTable<string | undefined>,
   sourceLocation: string,
+  reservedIds: ReadonlySet<number>,
 ): Record<string, string> {
   const snapshot = table.currentSnapshot();
+  const fingerprint = snapshotFingerprint(delta, sourceLocation);
+  const ids = [...reservedIds].filter((id) => id > table.metadata['last-column-id']).sort((a, b) => a - b);
   return {
     [properties.sourceId]: delta.metadata.id,
     [properties.sourceVersion]: String(delta.version),
-    [properties.fingerprint]: snapshotFingerprint(delta, sourceLocation),
+    [properties.fingerprint]: fingerprint,
     [properties.snapshotId]: snapshot ? String(snapshot['snapshot-id']) : '',
+    [properties.layout]: targetLayout(table),
+    [properties.metricsVersion]: metricsVersion,
+    [properties.reservedIds]: JSON.stringify([reservationTag(fingerprint, ids), ...ids]),
   };
 }
 
@@ -59,7 +86,11 @@ function sortedEntries(values: Readonly<Record<string, string | null>>) {
 }
 
 /** Identify the logical snapshot independently of checkpoint row order and integer decoding. */
-function snapshotFingerprint(delta: DeltaTable, location: string): string {
+function snapshotFingerprint(
+  delta: DeltaTable,
+  location: string,
+  mode: FingerprintMode = 'fingerprint',
+): string {
   const { metadata, protocol } = delta;
   const hash = createHash('sha256').update(
     JSON.stringify([
@@ -76,7 +107,7 @@ function snapshotFingerprint(delta: DeltaTable, location: string): string {
     ]),
   );
   const statistics = createHash('sha256');
-  const metricKey = sourceMetricsKey(planSchema(delta, undefined, 3));
+  const metricKey = sourceMetricsKey(planSchema(delta, undefined, 3), mode);
   const files = delta.files().toSorted((a, b) => {
     if (a.path === b.path) {
       return 0;
@@ -101,8 +132,40 @@ function snapshotFingerprint(delta: DeltaTable, location: string): string {
 export function snapshotSummary(delta: DeltaTable): Record<string, string> {
   return {
     [properties.sourceFormat]: 'DELTA',
+    [properties.sourceId]: delta.metadata.id,
     [properties.sourceVersion]: String(delta.version),
   };
+}
+
+// Earlier writers can advance a mirror while preserving unrelated properties.
+// Only the matching version certifies that all live files were checked.
+function reservationTag(fingerprint: string, ids: readonly number[]) {
+  return createHash('sha256').update(fingerprint).update(JSON.stringify(ids)).digest('base64url');
+}
+
+function readReservedIds(
+  text: string | undefined,
+  fingerprint: string | undefined,
+): ReadonlySet<number> | undefined {
+  if (!text || !fingerprint) {
+    return;
+  }
+  let items: unknown;
+  try {
+    items = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(items)) {
+    return;
+  }
+  const ids = items.slice(1);
+  if (
+    ids.every((id) => Number.isSafeInteger(id) && id > 0) &&
+    items[0] === reservationTag(fingerprint, ids)
+  ) {
+    return new Set(ids);
+  }
 }
 
 /** Checks that the table is a mirror that nobody else wrote to, and reads its state. */
@@ -126,7 +189,10 @@ export function readTargetState(table: IcebergTable, store: IcebergStore): Targe
     sourceId,
     sourceVersion: version === undefined ? undefined : BigInt(version),
     fingerprint: values[properties.fingerprint],
-    rewritten: (values[properties.snapshotId] ?? '') !== currentId(table),
+    reservedIds: readReservedIds(values[properties.reservedIds], values[properties.fingerprint]),
+    metricsVerified: values[properties.metricsVersion] === metricsVersion,
+    rewritten:
+      values[properties.layout] === undefined || (values[properties.snapshotId] ?? '') !== currentId(table),
   };
 }
 
@@ -136,6 +202,13 @@ export function assertOnlyRewritten(table: IcebergTable, store: IcebergStore): v
     throw new XTableError(
       'TARGET_CHANGED',
       `Restore gc.enabled=false on ${store.name} to protect the shared data files`,
+    );
+  }
+  const layout = table.properties()[properties.layout];
+  if (layout !== undefined && layout !== targetLayout(table)) {
+    throw new XTableError(
+      'TARGET_CHANGED',
+      `Schema, partitioning or name mapping changed in ${store.name}. Verify the edits before a rebuild.`,
     );
   }
   const synced = table.properties()[properties.snapshotId] ?? '';
@@ -155,6 +228,7 @@ export function assertOnlyRewritten(table: IcebergTable, store: IcebergStore): v
           'option to discard it and copy the Delta table again',
       );
     }
+    snapshots.delete(id);
     id = String(snapshot['parent-snapshot-id'] ?? '');
   }
 }
@@ -199,6 +273,17 @@ export async function verifiedSnapshot(
   }
   const actual = snapshotFingerprint(synced, sourceLocation);
   if (actual !== fingerprint) {
+    // Earlier publications included rounding in the fingerprint. A later
+    // typed checkpoint can also have replaced the original millisecond text.
+    if (
+      !state.metricsVerified &&
+      actual.split(':')[1] === fingerprint.split(':')[1] &&
+      (snapshotFingerprint(synced, sourceLocation, 'legacy-fingerprint') === fingerprint ||
+        (synced.files().some((file) => file.stats_parsed) &&
+          snapshotFingerprint(synced, sourceLocation, 'checkpoint-fingerprint') === fingerprint))
+    ) {
+      return synced;
+    }
     // Delta can intentionally omit all statistics on checkpoint. Refresh
     // unverified bounds from the live files without trusting a changed log.
     if (

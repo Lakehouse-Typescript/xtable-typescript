@@ -289,7 +289,15 @@ class RestStore implements IcebergStore {
         );
         return await this.#open(result.metadataLocation);
       } catch (error) {
-        if (started || getIcebergErrorCode(error) !== 'INVALID_ARGUMENT') {
+        // Some REST catalogs only stage managed tables. Register a complete
+        // external table instead, but never replay work after it has started.
+        const code = getIcebergErrorCode(error);
+        if (
+          started ||
+          (code !== 'INVALID_ARGUMENT' && code !== 'UNSUPPORTED_FEATURE') ||
+          typeof this.catalog.registerTable !== 'function' ||
+          !definition.location
+        ) {
           throw error;
         }
       }

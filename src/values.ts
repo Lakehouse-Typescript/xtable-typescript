@@ -4,6 +4,8 @@ const microsPerSecond = 1_000_000n;
 const microsPerDay = 86_400n * microsPerSecond;
 const minLong = -(1n << 63n);
 const maxLong = (1n << 63n) - 1n;
+// Gregorian dates repeat every 400 years, including the leap-day pattern.
+const daysPerCycle = 146_097;
 const minInt = -0x8000_0000;
 const maxInt = 0x7fff_ffff;
 
@@ -24,12 +26,20 @@ export function parseDateDays(text: string): number | undefined {
     return;
   }
   const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  // A full signed day count exceeds the range of JavaScript Date.
+  const cycles = Math.trunc(year / 400);
+  const withinCycle = year - cycles * 400;
   const date = new Date(0);
-  date.setUTCFullYear(year, month - 1, day);
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+  date.setUTCFullYear(withinCycle, month - 1, day);
+  if (
+    date.getUTCFullYear() !== withinCycle ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
     return;
   }
-  return date.getTime() / 86_400_000;
+  const days = cycles * daysPerCycle + date.getTime() / 86_400_000;
+  return days >= minInt && days <= maxInt ? days : undefined;
 }
 
 export interface ParsedTimestamp {
@@ -58,7 +68,7 @@ export function parseTimestampMicros(text: string): ParsedTimestamp | undefined 
     BigInt(days) * microsPerDay +
     BigInt(hour * 3600 + minute * 60 + second - offset * 60) * microsPerSecond +
     BigInt(fraction.slice(0, 6).padEnd(6, '0'));
-  return { micros, digits: fraction.length };
+  return micros >= minLong && micros <= maxLong ? { micros, digits: fraction.length } : undefined;
 }
 
 /** Tells whether a time in the Delta log leaves its time zone to the reader. */
@@ -80,11 +90,14 @@ function offsetMinutes(zone: string | undefined): number | undefined {
 }
 
 export function formatDateDays(days: number): string {
-  const date = new Date(days * 86_400_000);
-  const year = date.getUTCFullYear();
-  const digits = String(Math.abs(year)).padStart(4, '0');
-  const sign = year < 0 ? '-' : '';
-  return `${sign}${digits}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
+  const cycles = Math.trunc(days / daysPerCycle);
+  const date = new Date((days - cycles * daysPerCycle) * 86_400_000);
+  const year = date.getUTCFullYear() + cycles * 400;
+  let digits = String(Math.abs(year)).padStart(4, '0');
+  if (year < 0 || year > 9999) {
+    digits = (year < 0 ? '-' : '+') + digits;
+  }
+  return `${digits}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
 }
 
 /** ISO 8601 date and time with six fractional digits and no zone. */

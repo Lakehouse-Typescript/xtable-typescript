@@ -6,6 +6,7 @@ import { RestCatalog } from 'iceberg-typescript/rest';
 import { localFileIO } from 'iceberg-typescript/storage';
 import {
   getXTableErrorCode,
+  openMirrorPair,
   syncHudiToIceberg,
   syncDeltaToIceberg,
   syncIcebergToDelta,
@@ -85,3 +86,19 @@ if (hudiPlan.targetState === 'existing') {
 export const hudiSync: HudiToIcebergResult = await syncHudiToIceberg('/lake/hudi', { signal });
 // @ts-expect-error A read-only plan is distinct from a completed sync.
 export const hudiApplied: HudiToIcebergResult = hudiPlan;
+
+const readers = {
+  delta: { storage, location: 's3://lake/orders' },
+  iceberg: { catalog: rest, table, io: localFileIO },
+};
+const pair = await openMirrorPair({ ...readers, deltaVersion: 0n, signal });
+const replay = await openMirrorPair({ ...readers, pin: pair.pin });
+export const ids: [string, string | null, number] = [
+  replay.pin.deltaVersion,
+  replay.pin.icebergSnapshotId,
+  replay.pin.icebergSchemaId,
+];
+// @ts-expect-error Decimal strings belong to the serialized receipt.
+await openMirrorPair({ ...readers, deltaVersion: '1' });
+// @ts-expect-error A receipt already selects the version.
+await openMirrorPair({ ...readers, deltaVersion: 1n, pin: pair.pin });

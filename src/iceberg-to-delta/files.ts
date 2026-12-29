@@ -13,6 +13,23 @@ import { choosePartitionColumns, partitionReader, samePartitions } from './parti
 import type { PartitionReader } from './partitions.js';
 import { chooseLayout, currentLayout, fitsLayout } from './layout.js';
 import type { ColumnLayout } from './layout.js';
+import { transactions } from './target.js';
+
+/** Identifies the snapshot that added this live entry to the Iceberg table. */
+export const addedBy = 'xtable.source.added-by';
+
+export function directAppend(table: IcebergTable, delta: DeltaTable): boolean {
+  const current = table.currentSnapshot();
+  return (
+    current?.summary?.operation === 'append' &&
+    current['parent-snapshot-id'] != null &&
+    current['parent-snapshot-id'] === delta.transactionVersion(transactions.snapshot)
+  );
+}
+
+export function sameEntry({ active, task }: LiveFile): boolean {
+  return task.snapshotId != null && active?.tags?.[addedBy] === String(task.snapshotId);
+}
 
 export interface LiveFile {
   /** Path in the Delta log. */
@@ -113,9 +130,26 @@ export async function planLayout(
     });
   if (checked && samePartitions(checked, partitionColumns)) {
     const layout = currentLayout(checked, fields);
-    const added = await locate(files.filter(({ active }) => !active));
-    if (layout && added.every((file) => fitsLayout(fields, layout, file))) {
-      return { ...layout, ...partitioning };
+    if (layout) {
+      // A file may leave and return between syncs with a different descriptor.
+      // A matching path and size alone cannot verify the manifest row count.
+      const append = directAppend(table, checked);
+      const known: LiveFile[] = [],
+        pending: LiveFile[] = [];
+      for (const file of files) {
+        if (file.active && (append || sameEntry(file))) {
+          known.push(file);
+        } else {
+          pending.push(file);
+        }
+      }
+      const inspected = await locate(pending);
+      if (inspected.every((file) => fitsLayout(fields, layout, file))) {
+        return { ...layout, ...partitioning };
+      }
+      // Reuse the footers we just read when switching column mapping modes.
+      const others = await locate(known);
+      return { ...chooseLayout(fields, [...others, ...inspected]), ...partitioning };
     }
   }
   return { ...chooseLayout(fields, await locate(files)), ...partitioning };
@@ -123,5 +157,9 @@ export async function planLayout(
 
 /** Tells whether the deleted rows in the Delta table are the ones that apply now. */
 export function hasCurrentDeletes({ active, deletes }: LiveFile): boolean {
-  return active !== undefined && active.tags?.[deletesTag] === deletes;
+  return (
+    active !== undefined &&
+    active.tags?.[deletesTag] === deletes &&
+    (deletes !== undefined || !active.deletionVector)
+  );
 }

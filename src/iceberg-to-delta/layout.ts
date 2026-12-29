@@ -48,6 +48,7 @@ class LayoutChooser {
   struct(fields: readonly IcebergField[]): void {
     const stored = new Map(fields.map((field) => [field.id, this.#storedNames(field)]));
     const used = new Set([...stored.values()].flat().map((name) => name.toLowerCase()));
+    const reserved = new Set([...used, ...fields.map((field) => field.name.toLowerCase())]);
     const taken = new Set<string>();
     for (const field of fields) {
       const [only, ...others] = stored.get(field.id) ?? [];
@@ -58,11 +59,23 @@ class LayoutChooser {
         !taken.has(free.toLowerCase()) &&
         !this.#isTaken(field, free);
       this.stable &&= unique || only === undefined;
-      const name = unique ? free : `col-${field.id}`;
+      const name = unique ? free : this.#physicalName(field.id, reserved);
+      reserved.add(name.toLowerCase());
       taken.add(name.toLowerCase());
       this.names.set(field.id, name);
       this.#nested(field.type);
     }
+  }
+
+  // A generated name must stay absent from old files that lack this ID.
+  // A dropped column may already use the conventional col-N spelling.
+  #physicalName(id: number, reserved: ReadonlySet<string>): string {
+    const base = 'col-' + id;
+    let name = base;
+    for (let i = 1; reserved.has(name) || this.files.some((file) => file.siblings.get(id)?.has(name)); i++) {
+      name = base + '_' + i;
+    }
+    return name;
   }
 
   #storedNames({ id }: IcebergField): string[] {

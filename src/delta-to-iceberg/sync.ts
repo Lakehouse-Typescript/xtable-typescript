@@ -4,7 +4,7 @@ import type { DeltaTable } from 'delta-typescript';
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { SchemaInput } from 'iceberg-typescript/metadata';
 import type { DeleteFileReference, FileDelta, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
-import { XTableError, countOf, defined, errorMessage, getXTableErrorCode } from '../errors.js';
+import { XTableError, defined, errorMessage, getXTableErrorCode } from '../errors.js';
 import {
   dataFolder,
   icebergFolder,
@@ -20,10 +20,17 @@ import { assertOriginal } from '../origin.js';
 import { checkSyncOptions, retryConflicts } from '../options.js';
 import type { Checked } from '../options.js';
 import type { DeltaLocation, FileChanges, IcebergLocation, SyncOptions, SyncStatus } from '../types.js';
-import { isLocalTime } from '../values.js';
-import { writeDeletes } from './deletes.js';
-import { describeFile, filePartition, planDeletes, planFiles, prepareFiles } from './files.js';
-import type { DeletePlan, FilePlan, PreparedFile, PreparedFiles, SpecFields } from './files.js';
+import { checkDeletePositions, writeDeletes } from './deletes.js';
+import {
+  describeFile,
+  filePartition,
+  PhysicalIds,
+  planDeletes,
+  planFiles,
+  fileWarnings,
+  prepareChanges,
+} from './files.js';
+import type { DeletePlan, FilePlan, PreparedFile, SpecFields } from './files.js';
 import { trimHistory } from './history.js';
 import { planSchema, sameFields } from './schema.js';
 import type { SchemaPlan } from './schema.js';
@@ -139,6 +146,7 @@ async function assertSeparate(source: DeltaStore, store: IcebergStore): Promise<
 interface SyncPlan {
   /** The layout whose column IDs the next snapshot can reuse. */
   readonly priorLayout: IcebergTable | undefined;
+  readonly reservedIds: ReadonlySet<number>;
   readonly schema: SchemaPlan;
   readonly formatVersion: 2 | 3;
   readonly repartitioned: boolean;
@@ -188,13 +196,15 @@ class DeltaToIcebergSync {
     if (
       table?.metadata['format-version'] === formatVersion &&
       state?.sourceVersion === delta.version &&
+      state.metricsVerified &&
+      state.reservedIds &&
       state.synced !== undefined
     ) {
       const trimmed = dryRun ? { table, warnings: [] } : await this.#trim(table, delta);
       return result('up-to-date', delta, trimmed.table, { formatVersion, warnings: trimmed.warnings });
     }
     const layout = this.store.catalog && replacing?.sourceId === delta.metadata.id ? loaded : table;
-    const plan = await this.#plan(delta, layout, state?.synced, formatVersion);
+    const plan = await this.#plan(delta, layout, state, formatVersion);
     const status = state?.sourceVersion === undefined ? 'created' : 'updated';
     if (dryRun) {
       return result(status, delta, loaded, plan);
@@ -223,15 +233,33 @@ class DeltaToIcebergSync {
   async #plan(
     delta: DeltaTable,
     table: IcebergTable | undefined,
-    synced: DeltaTable | undefined,
+    state:
+      | {
+          synced: DeltaTable | undefined;
+          metricsVerified: boolean;
+          reservedIds: ReadonlySet<number> | undefined;
+        }
+      | undefined,
     formatVersion: 2 | 3,
+    retryIds?: ReadonlySet<number>,
   ): Promise<SyncPlan> {
     const existing = table && {
       fields: table.schema.fields,
       lastColumnId: table.metadata['last-column-id'],
       mapping: readNameMapping(table.properties()),
     };
-    const schema = planSchema(delta, existing, formatVersion);
+    const byName = delta.metadata.configuration['delta.columnMapping.mode'] !== 'id';
+    const physical = new PhysicalIds(
+      retryIds ?? state?.reservedIds,
+      existing?.lastColumnId ?? 0,
+      byName && !retryIds,
+    );
+    let schema = planSchema(delta, existing, formatVersion, physical.reserved);
+    // A returning name may intentionally expose a physical column again.
+    // In that case every file is checked against the proposed assignment.
+    if (schema.replaced && physical.reserved.size && !retryIds) {
+      schema = planSchema(delta, existing, formatVersion);
+    }
     const repartitioned = table !== undefined && !partitionsMatch(table, schema);
     // A replacement starts with an empty snapshot, even when it keeps the old layout.
     const files = await planFiles(
@@ -240,17 +268,30 @@ class DeltaToIcebergSync {
       this.settings.rebuild ? undefined : table,
       repartitioned,
       schema,
-      synced === undefined,
+      state?.metricsVerified ? state.synced : undefined,
     );
-    const deletes = await planDeletes(this.source, files, synced, {
+    const deletes = await planDeletes(this.source, files, state?.synced, {
       ...this.settings,
       formatVersion,
       io: this.store.io,
     });
     const added = [...files.added, ...deletes.restored];
-    const prepared = await this.#prepare({ ...files, added }, schema, table);
+    const prepared = await prepareChanges(
+      this.source,
+      this.settings,
+      table && this.store.name,
+      { ...files, added },
+      schema,
+      physical,
+      !state?.reservedIds,
+    );
+    if (physical.collision) {
+      return this.#plan(delta, table, state, formatVersion, physical.reserved);
+    }
+    checkDeletePositions(files, prepared, deletes);
     return {
       priorLayout: table,
+      reservedIds: physical.reserved,
       schema: { ...schema, mapping: prepared.mapping },
       formatVersion,
       repartitioned,
@@ -260,29 +301,6 @@ class DeltaToIcebergSync {
       deletes,
       warnings: fileWarnings(prepared, schema),
     };
-  }
-
-  async #prepare(
-    files: FilePlan,
-    schema: SchemaPlan,
-    table: IcebergTable | undefined,
-  ): Promise<PreparedFiles> {
-    try {
-      const prepared = await prepareFiles(this.source, files.added, schema, this.settings);
-      if (schema.replaced) {
-        await prepareFiles(this.source, files.kept, schema, this.settings);
-      }
-      return prepared;
-    } catch (error) {
-      if (table && schema.renumbered && getXTableErrorCode(error) === 'UNREADABLE_FILE') {
-        throw new XTableError(
-          'TARGET_MISMATCH',
-          `${this.store.name} has other field IDs than Delta. Sync with the rebuild option to build it again`,
-          { cause: error },
-        );
-      }
-      throw error;
-    }
   }
 
   #formatVersion(delta: DeltaTable, table: IcebergTable | undefined): 2 | 3 {
@@ -348,7 +366,9 @@ class DeltaToIcebergSync {
           );
         }
         await this.#applyFiles(change, delta, plan, written);
-        await change.updateProperties(syncProperties(delta, change.table, this.source.location));
+        await change.updateProperties(
+          syncProperties(delta, change.table, this.source.location, plan.reservedIds),
+        );
       };
       if (!base || this.settings.rebuild) {
         return await this.store.publish(this.#definition(delta, plan), base, work, signal);
@@ -434,28 +454,6 @@ class DeltaToIcebergSync {
       return { table, warnings };
     }
   }
-}
-
-function fileWarnings({ files, int96 }: PreparedFiles, { partitionFields }: SchemaPlan): string[] {
-  const times = partitionFields.filter(({ type }) => type === 'timestamptz');
-  const local = files.filter(({ add }) =>
-    times.some(({ storageName }) => isLocalTime(add.partitionValues[storageName])),
-  ).length;
-  return [
-    ...(int96 > 0
-      ? [`${countOf(int96, 'file')} with INT96 timestamps, which some Iceberg readers do not support`]
-      : []),
-    ...(local > 0
-      ? [`${countOf(local, 'file')} with partition times that name no time zone, read here as UTC`]
-      : []),
-    ...partitionFields
-      .filter(({ type }) => type === 'double' || type === 'float')
-      .map(
-        ({ name, type }) =>
-          `Partition column '${name}' is a ${type}. Spark reads it well, and PyIceberg rounds doubles ` +
-          'there and still shows deleted rows where the value is NaN',
-      ),
-  ];
 }
 
 function icebergSchema({ fields }: SchemaPlan): SchemaInput {

@@ -4,6 +4,7 @@
 xtable delta-to-iceberg <delta table> [options]
 xtable hudi-to-iceberg <Copy-on-Write table> [options]
 xtable iceberg-to-delta <iceberg table> [options]
+xtable match <delta table> <iceberg table> [--delta-version <n> | --pin <file>] [--json]
 ```
 
 | Option | Meaning |
@@ -15,6 +16,8 @@ xtable iceberg-to-delta <iceberg table> [options]
 | `--rebuild` | Rebuild the mirror for `delta-to-iceberg` or `iceberg-to-delta` |
 | `--dry-run` | Check the planned changes and report the current target in a read-only preview |
 | `--json` | Print the result as JSON |
+| `--delta-version <n>` | Read a published Delta version with [match](mirror-pairs.md) |
+| `--pin <file>` | Reopen the JSON receipt saved by `match --json` |
 | `--version` | Print the installed version |
 | `-h`, `--help` | Show usage and available options |
 

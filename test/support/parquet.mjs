@@ -74,8 +74,11 @@ function elements({ name, children, ...column }) {
 }
 
 /** Bytes of a Parquet file with this schema and no row groups. */
-export function parquetFile(columns, { rows = 0, padding = 0, magic = 'PAR1' } = {}) {
-  const schema = [struct({ 4: text('root'), 5: integer(columns.length) }), ...columns.flatMap(elements)];
+export function parquetFile(
+  columns,
+  { rows = 0, padding = 0, magic = 'PAR1', rootChildren = columns.length } = {},
+) {
+  const schema = [struct({ 4: text('root'), 5: integer(rootChildren) }), ...columns.flatMap(elements)];
   const footer = Buffer.from(
     struct({ 1: integer(2), 2: list(schema), 3: long(rows), 6: text('x'.repeat(padding)) }).bytes,
   );

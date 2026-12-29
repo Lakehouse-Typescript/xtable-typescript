@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { FileContent } from 'iceberg-typescript/manifests';
 import { encodeParquet } from 'iceberg-typescript/parquet';
-import { decodeDeletionVector, encodePuffin } from 'iceberg-typescript/puffin';
+import { encodePuffin } from 'iceberg-typescript/puffin';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { DeleteFileDescriptor } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
 import { defined } from '../errors.js';
 import { joinLocation } from '../locations.js';
-import type { DeletedRows } from '../deletion-vectors.js';
+import type { FilePlan, PreparedFiles, DeletePlan } from './files.js';
+import { bitmap, checkPositions, type DeletedRows } from '../deletion-vectors.js';
 
 /** Files that this package adds to the data folder of a table start with this name. */
 export const deleteFilePrefix = 'xtable-';
@@ -82,7 +83,7 @@ async function writePositions(
   { path: dataFile, partition, specId, rows }: FileDeletes,
   { io, folder, signal }: DeleteWriter,
 ): Promise<DeleteFileDescriptor> {
-  const positions = Array.from(decodeDeletionVector(rows.frame).positions(), (position) => ({
+  const positions = Array.from(bitmap(rows).positions(), (position) => ({
     file_path: dataFile,
     pos: position,
   }));
@@ -104,4 +105,17 @@ async function writePositions(
 
 function deleteLocation(folder: string, extension: string): string {
   return joinLocation(folder, `${deleteFilePrefix}${randomUUID()}.${extension}`);
+}
+
+/** Validate new vectors against the physical record counts before preview or publication. */
+export function checkDeletePositions(files: FilePlan, prepared: PreparedFiles, deletes: DeletePlan): void {
+  if (deletes.replaced.length) {
+    const counts = new Map(files.kept.map(({ location, task }) => [location, task.file.recordCount]));
+    for (const file of prepared.files) {
+      counts.set(file.location, file.rows);
+    }
+    for (const { location, rows } of deletes.replaced) {
+      checkPositions(rows, defined(counts.get(location), 'data file row count'), location);
+    }
+  }
 }

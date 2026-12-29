@@ -30,7 +30,7 @@ export function encodeBound(
   { text, isNumber }: StatisticText,
   side: 'lower' | 'upper',
   storedAsFloat: boolean,
-): Uint8Array | undefined {
+): Buffer | undefined {
   switch (type) {
     case 'string':
       return isNumber ? undefined : encodeText(text);
@@ -53,12 +53,54 @@ export function encodeBound(
   }
 }
 
-function encodeText(text: string): Uint8Array | undefined {
+function view(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** A promoted column can still carry bounds in its original physical width. */
+export function invertedBounds(type: string, min: Uint8Array, max: Uint8Array): boolean {
+  const lower = view(min);
+  const upper = view(max);
+  switch (type) {
+    case 'string':
+      return lower.compare(upper) > 0;
+    case 'int':
+    case 'date':
+    case 'long':
+    case 'timestamp':
+    case 'timestamptz':
+      return (
+        (lower.length === 4 ? lower.readInt32LE() : lower.readBigInt64LE()) >
+        (upper.length === 4 ? upper.readInt32LE() : upper.readBigInt64LE())
+      );
+    case 'float':
+    case 'double':
+      return (
+        (lower.length === 4 ? lower.readFloatLE() : lower.readDoubleLE()) >
+        (upper.length === 4 ? upper.readFloatLE() : upper.readDoubleLE())
+      );
+    default:
+      return decodeUnscaled(lower) > decodeUnscaled(upper);
+  }
+}
+
+function decodeUnscaled(data: Buffer): bigint {
+  return BigInt.asIntN(data.length * 8, BigInt(`0x${data.toString('hex')}`));
+}
+
+function encodeText(text: string): Buffer | undefined {
   const bytes = Buffer.from(text, 'utf8');
   return bytes.length <= maxTextBytes && text.isWellFormed() ? bytes : undefined;
 }
 
-function encodeInt(value: number | undefined): Uint8Array | undefined {
+export function encodeIntegerBound(type: 'int' | 'long', value: bigint): Buffer | undefined {
+  if (type === 'long') {
+    return encodeLong(value);
+  }
+  return BigInt.asIntN(32, value) === value ? encodeInt(Number(value)) : undefined;
+}
+
+function encodeInt(value: number | undefined): Buffer | undefined {
   if (value === undefined) {
     return;
   }
@@ -67,7 +109,7 @@ function encodeInt(value: number | undefined): Uint8Array | undefined {
   return bytes;
 }
 
-function encodeLong(value: bigint | undefined): Uint8Array | undefined {
+function encodeLong(value: bigint | undefined): Buffer | undefined {
   if (value === undefined || BigInt.asIntN(64, value) !== value) {
     return;
   }
@@ -81,7 +123,7 @@ function encodeFloating(
   type: 'float' | 'double',
   side: 'lower' | 'upper',
   storedAsFloat: boolean,
-): Uint8Array | undefined {
+): Buffer | undefined {
   // JSON holds the shortest text of a float, which is a different number when read as a double.
   const stored = type === 'float' || storedAsFloat ? Math.fround(value) : value;
   if (!Number.isFinite(stored)) {
@@ -99,7 +141,7 @@ function encodeFloating(
   return bytes;
 }
 
-function encodeTimestamp(text: string, side: 'lower' | 'upper'): Uint8Array | undefined {
+function encodeTimestamp(text: string, side: 'lower' | 'upper'): Buffer | undefined {
   const parsed = parseTimestampMicros(text);
   if (!parsed) {
     return;
@@ -110,7 +152,7 @@ function encodeTimestamp(text: string, side: 'lower' | 'upper'): Uint8Array | un
 }
 
 /** Big-endian two's complement in as few bytes as possible. */
-export function encodeUnscaled(value: bigint): Uint8Array {
+export function encodeUnscaled(value: bigint): Buffer {
   const magnitude = value < 0n ? ~value : value;
   const length = Math.floor(magnitude.toString(2).length / 8) + 1;
   const hex = BigInt.asUintN(length * 8, value)
@@ -124,7 +166,7 @@ export function encodeUnscaled(value: bigint): Uint8Array {
  * exact and safe text for it.
  */
 export function decodeBound(type: string, bytes: Uint8Array, side: 'lower' | 'upper'): unknown {
-  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const data = view(bytes);
   switch (type) {
     case 'string':
       return decodeText(data);
@@ -144,9 +186,7 @@ export function decodeBound(type: string, bytes: Uint8Array, side: 'lower' | 'up
     default: {
       const decimal = decimalType(type);
       return decimal && data.length > 0
-        ? rawNumber(
-            formatDecimal(BigInt.asIntN(data.length * 8, BigInt(`0x${data.toString('hex')}`)), decimal.scale),
-          )
+        ? rawNumber(formatDecimal(decodeUnscaled(data), decimal.scale))
         : undefined;
     }
   }

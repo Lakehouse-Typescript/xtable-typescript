@@ -8,11 +8,13 @@ import type { SchemaPlan } from './schema.js';
 export function checkReadable(
   footer: ParquetFooter,
   path: string,
-  schema: Pick<SchemaPlan, 'fields' | 'storageNames' | 'match'>,
+  schema: Pick<SchemaPlan, 'fields' | 'storageNames' | 'match'> &
+    Partial<Pick<SchemaPlan, 'partitionFields'>>,
   columns = new ColumnIndex(footer.columns),
   stored?: ReadonlySet<number>,
+  deferMissing?: (id: number) => boolean,
 ): ColumnCheck {
-  const check = new DeltaColumnCheck(footer, path, schema, stored);
+  const check = new DeltaColumnCheck(footer, path, schema, stored, deferMissing);
   check.struct(schema.fields, columns, []);
   return check;
 }
@@ -21,8 +23,10 @@ class DeltaColumnCheck extends ColumnCheck {
   constructor(
     footer: ParquetFooter,
     path: string,
-    readonly schema: Pick<SchemaPlan, 'storageNames' | 'match'>,
+    readonly schema: Pick<SchemaPlan, 'storageNames' | 'match'> &
+      Partial<Pick<SchemaPlan, 'partitionFields'>>,
     stored?: ReadonlySet<number>,
+    readonly deferMissing?: (id: number) => boolean,
   ) {
     super(footer, path, stored);
   }
@@ -38,11 +42,25 @@ class DeltaColumnCheck extends ColumnCheck {
     const name = this.schema.storageNames.get(field.id) ?? field.name;
     const named = columns.byName(name);
     if (!this.footer.hasIds) {
+      // Delta matches ID-mapped data only by ID. Falling back to Iceberg's
+      // name mapping here would expose bytes that Delta reads as null.
+      if (
+        named &&
+        this.schema.match === 'id' &&
+        !this.schema.partitionFields?.some(({ id }) => id === field.id)
+      ) {
+        throw this.problem(path, 'the matching column needs a Parquet field ID for Delta ID mapping');
+      }
       return named ?? this.#missing(name, columns, path);
     }
     const identified = columns.byId(field.id);
     // With names, a file with field IDs must agree on both, because Iceberg reads by ID.
     if (identified !== named) {
+      // Only a provisional ID can move. The planner retries once with every
+      // retired ID reserved and checks that final layout without deferrals.
+      if (!named && identified && this.deferMissing?.(field.id)) {
+        return undefined;
+      }
       const found = named ?? identified;
       throw this.problem(
         path,

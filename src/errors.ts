@@ -1,6 +1,7 @@
 export type XTableErrorCode =
   | 'INVALID_ARGUMENT'
   | 'TABLE_NOT_FOUND'
+  | 'VERSION_UNAVAILABLE'
   | 'UNSUPPORTED_FEATURE'
   | 'UNREADABLE_FILE'
   | 'CORRUPT_DATA'
@@ -11,6 +12,7 @@ export type XTableErrorCode =
 const codes: Readonly<Record<XTableErrorCode, true>> = {
   INVALID_ARGUMENT: true,
   TABLE_NOT_FOUND: true,
+  VERSION_UNAVAILABLE: true,
   UNSUPPORTED_FEATURE: true,
   UNREADABLE_FILE: true,
   CORRUPT_DATA: true,

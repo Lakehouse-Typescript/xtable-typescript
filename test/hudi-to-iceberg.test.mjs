@@ -3,7 +3,9 @@ import { cp, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createTable, s } from 'hudi-typescript';
+import { createTable, MemoryStorage, s } from 'hudi-typescript';
+import { hudiFiles } from '../dist/hudi-files.js';
+import { planHudiSchema } from '../dist/hudi-schema.js';
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { syncHudiToIceberg, syncIcebergToDelta } from '../dist/index.js';
@@ -429,4 +431,37 @@ test('legacy unpartitioned mirrors keep their layout on refresh', async (t) => {
   assert.deepEqual((await LocalTable.open(target)).spec().fields, []);
   assert.deepEqual(await read(target), rows);
   assert.equal((await syncHudiToIceberg(path)).status, 'up-to-date');
+});
+
+test('Hudi partition checks reuse only the current file trailer and refresh on the next plan', async (t) => {
+  const storage = new MemoryStorage('s3://lake/db/orders');
+  const table = await createTable(storage, schema, {
+    name: 'orders',
+    type: 'copy-on-write',
+    recordKey: 'id',
+    partitionBy: 'region',
+  });
+  const data = await table.append(rows);
+  const entries = await Promise.all(
+    storage
+      .keys()
+      .filter((path) => path.endsWith('.parquet'))
+      .map(async (path) => ({ path, rows: 1n, size: (await storage.stat(path)).size })),
+  );
+  assert.equal(entries.length, 2);
+  const pinned = Object.create(data, { planBaseFiles: { value: async () => entries } });
+  const read = storage.read.bind(storage);
+  const calls = [];
+  t.mock.method(storage, 'read', async (path, ...args) => {
+    if (path.endsWith('.parquet')) {
+      calls.push(path);
+    }
+    return read(path, ...args);
+  });
+  for (const concurrency of [1, 2]) {
+    calls.length = 0;
+    const plan = await hudiFiles(pinned, storage, planHudiSchema(pinned), undefined, concurrency);
+    assert.deepEqual(plan.files.map((file) => file.partition.region).sort(), ['East coast', 'West']);
+    assert.deepEqual(calls.sort(), entries.map((row) => row.path).sort());
+  }
 });

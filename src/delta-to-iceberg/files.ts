@@ -1,18 +1,20 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { AddFile, DeltaTable } from 'delta-typescript';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { DataFileDescriptor, FileScanTask, IcebergTable } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
-import { containsRows, readIcebergVector } from '../deletion-vectors.js';
+import { containsRows, readIcebergVectors } from '../deletion-vectors.js';
 import type { DeletedRows } from '../deletion-vectors.js';
 import { ignoreOtherColumns } from '../name-mapping.js';
 import type { NameMapping } from '../name-mapping.js';
-import { readFooter } from '../parquet/footer.js';
-import { partitionValue } from '../values.js';
+import { readFooter, type ParquetNode } from '../parquet/footer.js';
+import { XTableError, countOf, getXTableErrorCode } from '../errors.js';
+import { isLocalTime, partitionValue } from '../values.js';
 import { fileMetrics, metricsKey, sourceMetricsKey, statisticFields } from './metrics.js';
 import { checkReadable } from './readable.js';
 import type { SchemaPlan } from './schema.js';
 import type { DeltaStore } from '../delta-store.js';
-import { readDeletedRows, vectorKey } from './vectors.js';
+import { readDeltaVectors, vectorKey } from './vectors.js';
 
 export interface SourceFile {
   readonly location: string;
@@ -45,10 +47,23 @@ export async function planFiles(
   table: IcebergTable | undefined,
   repartitioned: boolean,
   schema: SchemaPlan,
-  verifyMetrics: boolean,
+  synced: DeltaTable | undefined,
 ): Promise<FilePlan> {
   const { partitionFields } = schema;
-  const sourceKey = verifyMetrics ? sourceMetricsKey(schema) : undefined;
+  const sourceKey = sourceMetricsKey(schema);
+  const previous = new Map(synced?.files().map((file) => [file.path, file]));
+  function sameMetrics(add: AddFile, task: FileScanTask): boolean {
+    // An add action can correct statistics while retaining immutable Parquet bytes.
+    const prior = previous.get(add.path);
+    if (
+      prior &&
+      prior.stats === add.stats &&
+      (prior.stats_parsed === add.stats_parsed || isDeepStrictEqual(prior.stats_parsed, add.stats_parsed))
+    ) {
+      return true;
+    }
+    return sourceKey(add) === (prior ? sourceKey(prior) : metricsKey(task.file.recordCount, task.file));
+  }
   const tasks = (await table?.planFiles()) ?? [];
   const live = new Map(tasks.map((task) => [task.file.path, task]));
   const added: SourceFile[] = [];
@@ -69,7 +84,7 @@ export async function planFiles(
       task &&
       !repartitioned &&
       task.file.fileSize === BigInt(add.size) &&
-      (!sourceKey || sourceKey(add) === metricsKey(task.file.recordCount, task.file)) &&
+      sameMetrics(add, task) &&
       partition.every((value, i) => {
         const field = spec?.[i];
         return field && Object.is(value, task.file.partition[field.name]);
@@ -97,12 +112,98 @@ export interface PreparedFiles {
   readonly mapping: NameMapping;
 }
 
+/** Physical IDs can outlive Delta columns even when the table matches files by name. */
+export class PhysicalIds {
+  readonly reserved: Set<number>;
+  collision = false;
+
+  constructor(
+    previous: ReadonlySet<number> | undefined,
+    readonly lastId: number,
+    readonly mayReplan: boolean,
+  ) {
+    this.reserved = new Set(previous);
+  }
+
+  readonly deferMissing = (id: number): boolean => {
+    if (!this.mayReplan || id <= this.lastId) {
+      return false;
+    }
+    this.reserved.add(id);
+    this.collision = true;
+    return true;
+  };
+
+  inspect(columns: readonly ParquetNode[], schema: SchemaPlan): void {
+    for (const { id, children } of columns) {
+      if (id !== undefined && id > this.lastId && !schema.storageNames.has(id)) {
+        this.reserved.add(id);
+      }
+      if (children.length) {
+        this.inspect(children, schema);
+      }
+    }
+  }
+}
+
+export async function prepareChanges(
+  source: DeltaStore,
+  settings: ReadOptions,
+  target: string | undefined,
+  files: FilePlan,
+  schema: SchemaPlan,
+  physical: PhysicalIds,
+  audit: boolean,
+): Promise<PreparedFiles> {
+  try {
+    const prepared = await prepareFiles(source, files.added, schema, settings, physical);
+    if (audit || schema.replaced) {
+      const added = new Set(files.added.map((file) => file.location));
+      const kept = files.kept.filter((file) => !added.has(file.location));
+      await prepareFiles(source, kept, schema, settings, physical);
+    }
+    return prepared;
+  } catch (error) {
+    if (target && schema.renumbered && getXTableErrorCode(error) === 'UNREADABLE_FILE') {
+      throw new XTableError(
+        'TARGET_MISMATCH',
+        `${target} has other field IDs than Delta. Sync with the rebuild option to build it again`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+export function fileWarnings({ files, int96 }: PreparedFiles, { partitionFields }: SchemaPlan): string[] {
+  const times = partitionFields.filter(({ type }) => type === 'timestamptz');
+  const local = files.filter(({ add }) =>
+    times.some(({ storageName }) => isLocalTime(add.partitionValues[storageName])),
+  ).length;
+  return [
+    ...(int96 > 0
+      ? [`${countOf(int96, 'file')} with INT96 timestamps, which some Iceberg readers do not support`]
+      : []),
+    ...(local > 0
+      ? [`${countOf(local, 'file')} with partition times that name no time zone, read here as UTC`]
+      : []),
+    ...partitionFields
+      .filter(({ type }) => type === 'double' || type === 'float')
+      .map(
+        ({ name, type }) =>
+          `Partition column '${name}' is a ${type}. Spark reads it well, and PyIceberg rounds doubles ` +
+          'there and still shows deleted rows where the value is NaN',
+      ),
+  ];
+}
+
 /** Reads the footer of each file, checks that both formats read it alike and collects metrics. */
 export async function prepareFiles(
   source: DeltaStore,
   files: readonly SourceFile[],
   schema: SchemaPlan,
   { concurrency, signal }: ReadOptions,
+  physical: PhysicalIds,
 ): Promise<PreparedFiles> {
   const fields = statisticFields(schema);
   let int96 = 0;
@@ -111,7 +212,17 @@ export async function prepareFiles(
     signal?.throwIfAborted();
     const { path, size } = file.add;
     const footer = await readFooter(source.fileReader(path, signal), Number(size), file.location);
-    const readable = checkReadable(footer, file.location, schema);
+    if (footer.hasIds) {
+      physical.inspect(footer.columns, schema);
+    }
+    const readable = checkReadable(
+      footer,
+      file.location,
+      schema,
+      undefined,
+      undefined,
+      physical.deferMissing,
+    );
     int96 += readable.int96 ? 1 : 0;
     mapping = ignoreOtherColumns(mapping, footer.columns);
     const metrics = fileMetrics(file.add, footer.rows, fields, schema.storageNames, readable.floatIds);
@@ -182,42 +293,40 @@ export async function planDeletes(
       }
     }
   }
-  const read = async (files: readonly SourceFile[]) => {
-    const rows = await mapConcurrent(files, concurrency, async ({ add }) =>
-      add.deletionVector ? readDeletedRows(source, add, add.deletionVector, signal) : undefined,
-    );
-    return files.flatMap((file, index) => {
-      const deleted = rows[index];
-      return deleted ? [{ ...file, rows: deleted }] : [];
-    });
-  };
-  const [ofAdded, ofChanged] = [await read(added), await read(changed)];
-  const rows = new Map(ofChanged.map((file) => [file.location, file.rows]));
-  const isRestored = await mapConcurrent(changed, concurrency, ({ location, task }) => {
-    const deleted = rows.get(location);
-    return deleted ? restoresRows(deleted, task.deletes, options) : Promise.resolve(false);
+  const files = [...added, ...changed];
+  const rows = await readDeltaVectors(
+    source,
+    files.map(({ add }) => add),
+    concurrency,
+    signal,
+  );
+  const replaced = files.flatMap((file) => {
+    const deleted = rows.get(file.add);
+    return deleted ? [{ ...file, rows: deleted }] : [];
+  });
+  // An Iceberg v3 replacement vector must include every earlier deletion.
+  // Group the previous vectors by object just like a forward sync.
+  const vectors =
+    options.formatVersion < 3
+      ? []
+      : changed.flatMap(({ add, task }) =>
+          rows.has(add) && task.deletes.length === 1 && task.deletes[0]?.file.format === 'PUFFIN'
+            ? [task]
+            : [],
+        );
+  const previous = await readIcebergVectors(vectors, options.io, concurrency, signal);
+  const restored = changed.filter(({ add, location, task }) => {
+    const deleted = rows.get(add);
+    if (!deleted || !task.deletes.length || options.formatVersion < 3) {
+      return false;
+    }
+    const prior = previous.get(location);
+    return !prior || !containsRows(deleted, prior);
   });
   return {
-    replaced: [...ofAdded, ...ofChanged],
+    replaced,
     outdated: changed.map(({ task }) => task),
-    restored: changed.filter((_, index) => isRestored[index]),
+    restored,
     filesChanged: changed.length,
   };
-}
-
-/** Tells whether a new deletion vector leaves out rows that earlier delete files hold. */
-async function restoresRows(
-  rows: DeletedRows,
-  deletes: FileScanTask['deletes'],
-  { io, formatVersion, signal }: DeleteOptions,
-): Promise<boolean> {
-  if (formatVersion < 3) {
-    return false;
-  }
-  for (const { file } of deletes) {
-    if (file.format !== 'PUFFIN' || !containsRows(rows, await readIcebergVector(file, io, signal))) {
-      return true;
-    }
-  }
-  return false;
 }

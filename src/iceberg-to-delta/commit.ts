@@ -4,11 +4,17 @@ import type { IcebergTable } from 'iceberg-typescript/table';
 import { defined } from '../errors.js';
 import { deletesTag } from './deletes.js';
 import type { DeletionVector } from './deletes.js';
-import type { FileLayout, LiveFile } from './files.js';
+import { addedBy, directAppend, sameEntry, type FileLayout, type LiveFile } from './files.js';
 import { hasRequiredField, usesType } from './layout.js';
 import { partitionText } from './partitions.js';
 import { fileStatistics } from './statistics.js';
-import { currentSnapshotId, sourceConfiguration, transactions } from './target.js';
+import {
+  currentSnapshotId,
+  metadataMarker,
+  sourceConfiguration,
+  stateMarker,
+  transactions,
+} from './target.js';
 
 export interface CommitPlan {
   readonly schema: DeltaSchema;
@@ -53,7 +59,13 @@ export function commitActions(input: CommitInput): object[] {
       commitInfo: {
         timestamp: lastUpdated,
         operation: 'SYNC',
-        operationParameters: { source: 'ICEBERG', snapshotId: String(snapshotId) },
+        operationParameters: {
+          source: 'ICEBERG',
+          snapshotId: String(snapshotId),
+          sourceId: table.uuid() ?? '',
+          schemaId: String(table.metadata['current-schema-id'] ?? 0),
+          metadataLocation: table.metadataLocation,
+        },
         isBlindAppend: false,
         engineInfo: 'xtable-typescript',
         txnId: randomUUID(),
@@ -61,10 +73,12 @@ export function commitActions(input: CommitInput): object[] {
     },
     ...(delta && sameProtocol(delta.protocol, protocol) ? [] : [{ protocol }]),
     ...(keepsMetadata ? [] : [{ metaData }]),
+    { txn: { appId: transactions.metadata, version: metadataMarker(table.metadataLocation), lastUpdated } },
     { txn: { appId: transactions.snapshot, version: snapshotId, lastUpdated } },
     { txn: { appId: transactions.version, version, lastUpdated } },
+    { txn: { appId: transactions.state, version: stateMarker(metaData, snapshotId, version), lastUpdated } },
     ...fileActions(input),
-    ...(keepsMetadata ? [] : refreshedFiles(plan)),
+    ...refreshedFiles(input, keepsMetadata),
   ];
 }
 
@@ -175,12 +189,21 @@ function fileActions({ plan, vectors, dataChange }: CommitInput): object[] {
   return actions;
 }
 
-/** Writes files again whose statistics or partition values follow from new table metadata. */
-function refreshedFiles({ layout, unchanged }: CommitPlan): object[] {
+// A path can leave and return with corrected metrics between two syncs.
+// An unchanged manifest entry can reuse all of its typed statistics.
+function refreshedFiles({ table, delta, plan }: CommitInput, keepsMetadata: boolean): object[] {
+  const { layout, unchanged } = plan;
+  if (keepsMetadata && delta && directAppend(table, delta)) {
+    return [];
+  }
   return unchanged.flatMap((file) => {
     const active = defined(file.active, 'Delta file');
+    if (keepsMetadata && sameEntry(file)) {
+      return [];
+    }
     const add = addFile(file, layout, active.deletionVector ?? undefined, false);
-    return add.stats === active.stats && sameValues(add.partitionValues, active.partitionValues)
+    const moved = active.tags?.[addedBy] !== undefined && active.tags[addedBy] !== add.tags?.[addedBy];
+    return !moved && add.stats === active.stats && sameValues(add.partitionValues, active.partitionValues)
       ? []
       : [{ add }];
   });
@@ -211,7 +234,10 @@ function addFile(
     dataChange,
     stats: fileStatistics(task.file, statisticFields, names, deletionVector !== undefined),
     ...(deletionVector && { deletionVector }),
-    ...(deletes !== undefined && { tags: { [deletesTag]: deletes } }),
+    tags: {
+      ...(deletes !== undefined && { [deletesTag]: deletes }),
+      ...(task.snapshotId != null && { [addedBy]: String(task.snapshotId) }),
+    },
   };
 }
 

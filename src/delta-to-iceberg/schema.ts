@@ -40,12 +40,13 @@ export function planSchema(
   delta: Pick<DeltaTable, 'schema' | 'metadata'>,
   existing: ExistingSchema | undefined,
   formatVersion: number,
+  reserved: ReadonlySet<number> = new Set(),
 ): SchemaPlan {
   const mode = delta.metadata.configuration['delta.columnMapping.mode'] ?? 'none';
   const largestId = Number(delta.metadata.configuration['delta.columnMapping.maxColumnId'] ?? 0);
   const planner = new SchemaPlanner(mode, existing, formatVersion);
   const { fields, mapping } = planner.struct(delta.schema, existing?.fields, '');
-  planner.assignIds(largestId);
+  planner.assignIds(largestId, mode === 'id' ? new Set() : reserved);
   const storageNames = mappedNames(mapping);
   const partitionFields = delta.metadata.partitionColumns.map((column) => {
     const field = fields.find(({ name }) => name === column);
@@ -103,7 +104,7 @@ class SchemaPlanner {
   readonly #mode: string;
   readonly #names: ReadonlyMap<number, string>;
   /** Names of all columns that files of the target have, with columns that the schema dropped. */
-  readonly #storedNames: ReadonlySet<string>;
+  readonly #siblings = new Map<number, ReadonlySet<string>>();
   readonly #lastColumnId: number;
   readonly #formatVersion: number;
   readonly #fields: PendingId[] = [];
@@ -112,7 +113,22 @@ class SchemaPlanner {
   constructor(mode: string, existing: ExistingSchema | undefined, formatVersion: number) {
     this.#mode = mode;
     this.#names = mappedNames(existing?.mapping ?? []);
-    this.#storedNames = new Set(this.#names.values());
+    // A nested name in one struct cannot replace a field in another struct.
+    const remember = (level: NameMapping) => {
+      const names = new Set(level.flatMap((field) => field.names.map((name) => name.toLowerCase())));
+      for (const field of level) {
+        const id = field['field-id'];
+        if (id !== undefined) {
+          this.#siblings.set(id, names);
+        }
+        if (field.fields) {
+          remember(field.fields);
+        }
+      }
+    };
+    if (existing) {
+      remember(existing.mapping);
+    }
     this.#lastColumnId = existing?.lastColumnId ?? 0;
     this.#formatVersion = formatVersion;
   }
@@ -121,15 +137,19 @@ class SchemaPlanner {
     const previousByName = new Map(
       previous?.map((field) => [this.#names.get(field.id) ?? field.name, field]),
     );
+    const siblings = previous?.[0] ? this.#siblings.get(previous[0].id) : undefined;
     const planned = schema.fields.map((field) => {
       const storageName = this.#storageName(field);
-      return this.#field(field, storageName, previousByName.get(storageName), parent + field.name);
+      const candidate = previousByName.get(storageName);
+      const previousField = candidate && keepsId(candidate.type, field.type) ? candidate : undefined;
+      this.replaced ||= !previousField && Boolean(siblings?.has(storageName.toLowerCase()));
+      return this.#field(field, storageName, previousField, parent + field.name);
     });
     return { fields: planned.map(({ field }) => field), mapping: planned.map(({ mapping }) => mapping) };
   }
 
   /** Keeps known IDs first, then follows Delta's order: struct fields before list and map entries. */
-  assignIds(largestDeltaId: number): void {
+  assignIds(largestDeltaId: number, reserved: ReadonlySet<number>): void {
     const pending = [...this.#fields, ...this.#elements];
     const used = new Set<number>();
     for (const { previous, path } of pending) {
@@ -142,15 +162,29 @@ class SchemaPlanner {
     }
     const preferred = pending.map((item) => item.preferred ?? 0);
     let next = Math.max(this.#lastColumnId, largestDeltaId, ...preferred);
+    const allocate = () => {
+      do {
+        next++;
+      } while (reserved.has(next));
+      return next;
+    };
     for (const item of pending) {
-      item.assign(item.previous ?? this.#newId(item, used, () => ++next));
+      item.assign(item.previous ?? this.#newId(item, used, reserved, allocate));
     }
   }
 
-  #newId({ preferred }: PendingId, used: Set<number>, allocate: () => number): number {
+  #newId(
+    { preferred }: PendingId,
+    used: Set<number>,
+    reserved: ReadonlySet<number>,
+    allocate: () => number,
+  ): number {
     // An Iceberg table never assigns an ID again, not even after its column was dropped.
     const id =
-      preferred !== undefined && preferred > this.#lastColumnId && !used.has(preferred)
+      preferred !== undefined &&
+      preferred > this.#lastColumnId &&
+      !used.has(preferred) &&
+      !reserved.has(preferred)
         ? preferred
         : allocate();
     used.add(id);
@@ -165,11 +199,9 @@ class SchemaPlanner {
   #field(
     source: DeltaField,
     storageName: string,
-    candidate: IcebergField | undefined,
+    previous: IcebergField | undefined,
     path: string,
   ): { field: Field; mapping: MutableMapping } {
-    const previous = candidate && keepsId(candidate.type, source.type) ? candidate : undefined;
-    this.replaced ||= previous === undefined && this.#storedNames.has(storageName);
     const field: Field = { id: 0, name: source.name, required: false, type: 'string' };
     const mapping: MutableMapping = { 'field-id': 0, names: [storageName] };
     const deltaId = this.#mode === 'none' ? undefined : source.metadata['delta.columnMapping.id'];

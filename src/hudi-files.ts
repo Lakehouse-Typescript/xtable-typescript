@@ -107,9 +107,22 @@ async function inspectFile(
   signal?: AbortSignal,
 ) {
   async function inspect(location: string, size: number, read: RangeReader) {
-    const footer = await readFooter(read, size, path);
+    // Keep only the first footer range for this file. Small files fit entirely
+    // inside it, and the partition reader can also reuse the trailer of a large file.
+    let tail: { offset: number; bytes: Uint8Array } | undefined;
+    const shared: RangeReader = async (offset, length) => {
+      signal?.throwIfAborted();
+      if (tail && offset >= tail.offset && offset + length <= tail.offset + tail.bytes.length) {
+        const start = offset - tail.offset;
+        return tail.bytes.subarray(start, start + length);
+      }
+      const bytes = await read(offset, length);
+      tail ??= { offset, bytes };
+      return bytes;
+    };
+    const footer = await readFooter(shared, size, path);
     const partition =
-      live.get(location)?.partition ?? (await readPartition({ size, read }, path, keys, signal));
+      live.get(location)?.partition ?? (await readPartition({ size, read: shared }, path, keys, signal));
     return { location, size, footer, partition };
   }
   if (typeof source !== 'string') {

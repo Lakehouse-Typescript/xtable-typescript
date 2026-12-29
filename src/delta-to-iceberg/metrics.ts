@@ -1,10 +1,11 @@
 import type { AddFile } from 'delta-typescript';
+import { parseIcebergJson } from 'iceberg-typescript';
 import type { Field } from 'iceberg-typescript/metadata';
 import type { DataFileDescriptor } from 'iceberg-typescript/table';
-import { encodeBound } from '../bounds.js';
+import { encodeBound, encodeIntegerBound, invertedBounds } from '../bounds.js';
 import type { StatisticText } from '../bounds.js';
 import { JsonNumber, isRecord, parseExactJson } from '../json.js';
-import { formatTimestampMicros, parseDecimal, parseLong } from '../values.js';
+import { formatTimestampMicros, parseDateDays, parseDecimal, parseLong } from '../values.js';
 import type { SchemaPlan } from './schema.js';
 
 type Metrics = Pick<DataFileDescriptor, 'valueCounts' | 'nullCounts' | 'lowerBounds' | 'upperBounds'>;
@@ -20,12 +21,24 @@ export function statisticFields(schema: SchemaPlan) {
 /** Compare the same typed bounds used for file pruning, independent of JSON spelling or map order. */
 export function metricsKey(rows: bigint | undefined, metrics: Metrics): string {
   function entries(values: ReadonlyMap<number, bigint | Uint8Array> | null | undefined) {
-    return Array.from(values ?? [])
-      .sort(([a], [b]) => a - b)
-      .map(([id, value]) => [
-        id,
-        typeof value === 'bigint' ? String(value) : Buffer.from(value).toString('hex'),
-      ]);
+    const pairs: [number, string][] = [];
+    let ordered = true;
+    let previous = -1;
+    for (const [id, value] of values ?? []) {
+      if (id < previous) {
+        ordered = false;
+      }
+      previous = id;
+      const encoded =
+        typeof value === 'bigint'
+          ? String(value)
+          : (Buffer.isBuffer(value)
+              ? value
+              : Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+            ).toString('hex');
+      pairs.push([id, encoded]);
+    }
+    return ordered ? pairs : pairs.sort(([a], [b]) => a - b);
   }
   return JSON.stringify([
     rows?.toString(),
@@ -36,13 +49,16 @@ export function metricsKey(rows: bigint | undefined, metrics: Metrics): string {
   ]);
 }
 
-export function sourceMetricsKey(schema: SchemaPlan) {
+export type FingerprintMode = 'fingerprint' | 'legacy-fingerprint' | 'checkpoint-fingerprint';
+type Purpose = 'pruning' | FingerprintMode;
+
+export function sourceMetricsKey(schema: SchemaPlan, purpose: Purpose = 'pruning') {
   const fields = statisticFields(schema);
   const floatIds = new Set<number>();
   return (file: AddFile) => {
     const stats = statistics(file);
     const rows = countOf(stats?.numRecords);
-    return metricsKey(rows, columnMetrics(stats, rows, fields, schema.storageNames, floatIds));
+    return metricsKey(rows, columnMetrics(stats, rows, fields, schema.storageNames, floatIds, purpose));
   };
 }
 
@@ -54,7 +70,7 @@ export function fileMetrics(
   names: ReadonlyMap<number, string>,
   floatIds: ReadonlySet<number>,
 ): Metrics {
-  return columnMetrics(statistics(file), rows, fields, names, floatIds);
+  return columnMetrics(statistics(file), rows, fields, names, floatIds, 'pruning');
 }
 
 function columnMetrics(
@@ -63,6 +79,7 @@ function columnMetrics(
   fields: readonly Field[],
   names: ReadonlyMap<number, string>,
   floatIds: ReadonlySet<number>,
+  purpose: Purpose,
 ): Metrics {
   // Statistics of another row count describe a different file.
   if (!stats || (stats['numRecords'] !== undefined && countOf(stats['numRecords']) !== rows)) {
@@ -87,14 +104,26 @@ function columnMetrics(
         continue;
       }
       const nullCount = countOf(nulls[name]);
-      if (nullCount !== undefined && nullCount >= 0n && (rows === undefined || nullCount <= rows)) {
+      const lower = boundOf(type, min[name], 'lower', floatIds.has(id), purpose);
+      const upper = boundOf(type, max[name], 'upper', floatIds.has(id), purpose);
+      const validCount =
+        nullCount !== undefined && nullCount >= 0n && (rows === undefined || nullCount <= rows);
+      // Preserve the v1 source fingerprint even for contradictory bounds.
+      // Only the metrics published for pruning should discard those columns.
+      if (
+        purpose === 'pruning' &&
+        ((lower && upper && invertedBounds(type, lower, upper)) ||
+          (nullCount !== undefined &&
+            (!validCount || (nullCount === rows && (min[name] != null || max[name] != null)))))
+      ) {
+        continue;
+      }
+      if (validCount) {
         nullCounts.set(id, nullCount);
         if (rows !== undefined) {
           valueCounts.set(id, rows);
         }
       }
-      const lower = boundOf(type, min[name], 'lower', floatIds.has(id));
-      const upper = boundOf(type, max[name], 'upper', floatIds.has(id));
       if (lower) {
         lowerBounds.set(id, lower);
       }
@@ -115,7 +144,9 @@ function columnMetrics(
 function statistics(file: AddFile): StatisticTree | undefined {
   if (file.stats) {
     try {
-      const stats = parseExactJson(file.stats);
+      // Preserve source spelling for decimals and exponents. Integer-only logs
+      // can use the lossless integer reader without a reviver on every value.
+      const stats = /\d[.eE]/.test(file.stats) ? parseExactJson(file.stats) : parseIcebergJson(file.stats);
       if (isRecord(stats)) {
         return stats;
       }
@@ -148,25 +179,45 @@ function boundOf(
   value: unknown,
   side: 'lower' | 'upper',
   storedAsFloat: boolean,
-): Uint8Array | undefined {
-  const text = statisticText(type, value);
-  return text && encodeBound(type, text, side, storedAsFloat);
+  purpose: Purpose,
+): Buffer | undefined {
+  if ((type === 'int' || type === 'long') && typeof value !== 'string') {
+    const integer = countOf(value);
+    return integer === undefined ? undefined : encodeIntegerBound(type, integer);
+  }
+  const legacy = purpose === 'legacy-fingerprint' || purpose === 'checkpoint-fingerprint';
+  const timestamp = type === 'timestamp' || type === 'timestamptz';
+  if (timestamp && typeof value !== 'string') {
+    const micros = countOf(value);
+    if (micros === undefined || BigInt.asIntN(64, micros) !== micros) {
+      return;
+    }
+    if (legacy && !legacyDate(formatTimestampMicros(micros))) {
+      return;
+    }
+    // A typed checkpoint stores .123 and .123000 as the same integer.
+    const rounded = purpose === 'pruning' || purpose === 'checkpoint-fingerprint';
+    const slack = rounded && side === 'upper' && micros % 1000n === 0n ? 999n : 0n;
+    return encodeIntegerBound('long', micros + slack);
+  }
+  const text = statisticText(value);
+  if (!text || (legacy && (timestamp || type === 'date') && !legacyDate(text.text))) {
+    return;
+  }
+  // Fingerprint the recorded instant independently of pruning slack.
+  const bound = timestamp && purpose === 'fingerprint' ? 'lower' : side;
+  return encodeBound(type, text, bound, storedAsFloat);
 }
 
-function statisticText(type: string, value: unknown): StatisticText | undefined {
+// Older mirrors skipped calendar bounds beyond the JavaScript Date range.
+function legacyDate(text: string): boolean {
+  const days = parseDateDays(text.split(/[T ]/, 1)[0] ?? '');
+  return days !== undefined && Math.abs(days) <= 100_000_000;
+}
+
+function statisticText(value: unknown): StatisticText | undefined {
   if (value instanceof JsonNumber || typeof value === 'bigint' || typeof value === 'number') {
-    const text = value instanceof JsonNumber ? value.text : String(value);
-    if (type.startsWith('timestamp')) {
-      const micros = countOf(value);
-      return micros === undefined
-        ? undefined
-        : { text: `${formatTimestampMicros(micros)}Z`, isNumber: false };
-    }
-    if (type === 'int' || type === 'long') {
-      const integer = countOf(value);
-      return integer === undefined ? undefined : { text: String(integer), isNumber: true };
-    }
-    return { text, isNumber: true };
+    return { text: value instanceof JsonNumber ? value.text : String(value), isNumber: true };
   }
   return typeof value === 'string' ? { text: value, isNumber: false } : undefined;
 }
