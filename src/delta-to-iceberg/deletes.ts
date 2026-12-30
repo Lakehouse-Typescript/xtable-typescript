@@ -6,6 +6,7 @@ import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { DeleteFileDescriptor } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
 import { defined } from '../errors.js';
+import { positionDeleteSchema } from '../iceberg-schema.js';
 import { joinLocation } from '../locations.js';
 import type { FilePlan, PreparedFiles, DeletePlan } from './files.js';
 import { bitmap, checkPositions, type DeletedRows } from '../deletion-vectors.js';
@@ -13,9 +14,6 @@ import { bitmap, checkPositions, type DeletedRows } from '../deletion-vectors.js
 /** Files that this package adds to the data folder of a table start with this name. */
 export const deleteFilePrefix = 'xtable-';
 
-// Reserved field IDs from the Iceberg specification.
-const filePathField = { id: 2147483546, name: 'file_path', required: true, type: 'string' } as const;
-const positionField = { id: 2147483545, name: 'pos', required: true, type: 'long' } as const;
 const rowPositionId = 2147483645;
 
 export interface FileDeletes {
@@ -87,8 +85,7 @@ async function writePositions(
     file_path: dataFile,
     pos: position,
   }));
-  const schema = { type: 'struct', 'schema-id': 0, fields: [filePathField, positionField] } as const;
-  const bytes = encodeParquet(schema, positions, {}, true);
+  const bytes = encodeParquet(positionDeleteSchema, positions, {}, true);
   const path = deleteLocation(folder, 'deletes.parquet');
   await io.write(path, bytes, signal);
   return {

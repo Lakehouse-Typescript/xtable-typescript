@@ -162,6 +162,18 @@ python3 -m venv /tmp/xtable-interop
 PYTHON=/tmp/xtable-interop/bin/python npm run check:interop
 ```
 
+### Benchmark Iceberg position deletes
+
+The local benchmark uses ten Parquet files with one million rows in total.
+It measures publishing a new Delta table and previewing an incremental sync
+with 1,000 and 500,000 deleted rows. Each result is the median of seven
+runs after three warmups. Table setup and result checks are outside the timer.
+
+```sh
+npm run build
+node scripts/bench-position-deletes.mjs
+```
+
 ### Trace column names across schema changes
 
 The mapping fixtures keep a dropped column’s name until another column uses

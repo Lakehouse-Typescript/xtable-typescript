@@ -61,9 +61,9 @@ async function fromDelta(path, formatVersion) {
   console.log(`PyIceberg verified v${formatVersion} across interrupted rebuild and incremental sync`);
 }
 
-async function fromIceberg(path) {
+async function fromIceberg(path, formatVersion) {
   const args = ['iceberg-to-delta', path];
-  let table = await (await newIceberg(path)).append(initial);
+  let table = await (await newIceberg(path, { formatVersion })).append(initial);
   assert.equal(sync(args).status, 'created');
   table = await table.deleteWhere({ column: 'id', op: 'eq', value: 2n });
   table = await table.updateSchema((schema) => schema.addColumn('quantity', 'int'));
@@ -74,7 +74,7 @@ async function fromIceberg(path) {
   check('delta', path, 1, [...retained, extra]);
   const retry = sync(args);
   assert.deepEqual([retry.status, retry.version], ['up-to-date', '1']);
-  console.log('delta-rs verified the previous and committed versions across both interruptions');
+  console.log(`delta-rs verified Iceberg v${formatVersion} deletes across both interruptions`);
 }
 
 async function fromHudi(path) {
@@ -158,8 +158,8 @@ const root = await mkdtemp(join(tmpdir(), 'xtable-interop-'));
 try {
   for (const version of [2, 3]) {
     await fromDelta(join(root, `delta-v${version}`), version);
+    await fromIceberg(join(root, `iceberg-v${version}`), version);
   }
-  await fromIceberg(join(root, 'iceberg'));
   await fromHudi(join(root, 'hudi'));
   await nestedHudi(join(root, 'nested'));
 } finally {

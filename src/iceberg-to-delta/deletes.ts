@@ -8,6 +8,8 @@ import { readIcebergVectors } from '../deletion-vectors.js';
 import type { DeletedRows } from '../deletion-vectors.js';
 import type { DeltaStore } from '../delta-store.js';
 import { XTableError, defined } from '../errors.js';
+import { canReadPositions, readPositionDeletes } from './positions.js';
+import { RowMask } from './row-mask.js';
 
 export type DeletionVector = NonNullable<AddFile['deletionVector']>;
 
@@ -58,30 +60,29 @@ export async function readDeletedRows(
 ): Promise<ReadonlyMap<string, DeletedRows>> {
   const { concurrency, signal } = options;
   signal?.throwIfAborted();
-  const isVector = ({ deletes: [first, ...others] }: FileScanTask): boolean =>
-    first?.file.format === 'PUFFIN' && others.length === 0;
-  const result = await readIcebergVectors(tasks.filter(isVector), options.io, concurrency, signal);
+  const vectors: FileScanTask[] = [];
+  const positions: FileScanTask[] = [];
+  const scans: FileScanTask[] = [];
+  for (const task of tasks) {
+    if (task.deletes.length === 1 && task.deletes[0]?.file.format === 'PUFFIN') {
+      vectors.push(task);
+    } else if (canReadPositions(task, options.io)) {
+      positions.push(task);
+    } else {
+      scans.push(task);
+    }
+  }
+  const result = await readIcebergVectors(vectors, options.io, concurrency, signal);
   signal?.throwIfAborted();
-  const scans = tasks.filter((task) => !isVector(task));
+  if (positions.length) {
+    await readPositionDeletes(positions, options, result);
+  }
   // Share delete readers within a group and release its row masks before starting the next one.
   for (let start = 0; start < scans.length; start += concurrency) {
     signal?.throwIfAborted();
     await scanDeletedRows(table, scans.slice(start, start + concurrency), result, signal);
   }
   return result;
-}
-
-interface KeptRows {
-  readonly count: number;
-  readonly bits: Uint8Array;
-}
-
-function rowMask({ path, recordCount }: FileScanTask['file']): KeptRows {
-  const count = Number(recordCount);
-  if (!Number.isSafeInteger(count) || count < 0) {
-    throw new XTableError('CORRUPT_DATA', `Invalid record count for ${path}: ${recordCount}`);
-  }
-  return { count, bits: new Uint8Array(Math.ceil(count / 8)) };
 }
 
 /** Finds rows that position and equality deletes remove: the ones that a scan leaves out. */
@@ -91,7 +92,7 @@ async function scanDeletedRows(
   result: Map<string, DeletedRows>,
   signal: AbortSignal | undefined,
 ): Promise<void> {
-  const kept = new Map(tasks.map(({ file }) => [file.path, rowMask(file)] as const));
+  const kept = new Map(tasks.map(({ file }) => [file.path, new RowMask(file)] as const));
   for await (const { rowCount, columns } of table.scanColumns(
     { columns: ['_file', '_pos'], ...(signal && { signal }) },
     tasks,
@@ -101,40 +102,20 @@ async function scanDeletedRows(
     const positions = columns['_pos'] ?? [];
     for (let row = 0; row < rowCount; row++) {
       const path = String(files[row]);
-      const { count, bits } = defined(kept.get(path), 'scanned data file');
+      const mask = defined(kept.get(path), 'scanned data file');
       const position = Number(defined(positions[row], 'scanned row position'));
-      if (!Number.isSafeInteger(position) || position < 0 || position >= count) {
+      if (!Number.isSafeInteger(position) || position < 0 || position >= mask.count) {
         throw new XTableError('CORRUPT_DATA', `Invalid row position for ${path}: ${position}`);
       }
-      // The byte index can exceed the range of a 32-bit shift.
-      const index = Math.floor(position / 8);
-      const previous = bits[index] ?? 0;
-      const mask = 1 << (position % 8);
-      if (previous & mask) {
+      if (!mask.mark(position)) {
         throw new XTableError('CORRUPT_DATA', `Duplicate row position for ${path}: ${position}`);
       }
-      bits[index] = previous | mask;
     }
   }
   for (const [path, rows] of kept) {
     signal?.throwIfAborted();
-    const { bytes, cardinality } = encodeDeletionVector(deletedPositions(rows));
+    const { bytes, cardinality } = encodeDeletionVector(rows.positions('unmarked'));
     result.set(path, { frame: bytes, count: cardinality });
-  }
-}
-
-function* deletedPositions({ count, bits }: KeptRows): Generator<bigint, void, unknown> {
-  for (let index = 0; index < bits.length; index++) {
-    const byte = bits[index] ?? 0;
-    if (byte === 0xff) {
-      continue;
-    }
-    const start = index * 8;
-    for (let bit = 0; bit < 8 && start + bit < count; bit++) {
-      if ((byte & (1 << bit)) === 0) {
-        yield BigInt(start + bit);
-      }
-    }
   }
 }
 

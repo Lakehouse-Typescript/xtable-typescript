@@ -32,11 +32,19 @@ reads adjacent blobs in the same Puffin file together in ranges of up to 8 MiB,
 with a dedicated read for each larger blob. Storage adapters with whole-file
 reads fetch each shared Puffin file once per plan.
 
-For position and
-equality deletes, it scans up to `concurrency` data files per batch and tracks
-surviving rows with one bit per row. Set `concurrency: 1` to keep this bitmap
-to one file at a time. A file with one million rows needs 125,000 bytes for
-the bitmap. Scan buffers and the encoded Delta vectors use additional memory.
+When a data file has only position deletes, XTable reads `file_path` and
+`pos` directly from Parquet, Avro or ORC delete files. It reads each shared
+delete file once for these tasks, even with `concurrency: 1`. Each position
+counts once, including when several files delete the same row. Preview and
+sync both reject positions outside the data file and mismatched delete counts
+with `CORRUPT_DATA` before publishing a Delta version.
+
+For equality deletes, mixed deletes and files that need Iceberg's path
+resolution or decryption, XTable scans up to `concurrency` data files per
+batch. It tracks surviving rows with one bit per row. Set `concurrency: 1`
+to keep this bitmap to one file at a time. A file with one million rows needs
+125,000 bytes for the bitmap. Scan buffers and the encoded Delta vectors use
+additional memory.
 
 ## Columns
 
