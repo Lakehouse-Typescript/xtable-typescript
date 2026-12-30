@@ -29,6 +29,7 @@ Options:
   --format-version <2|3>  Iceberg format version for delta-to-iceberg
   --rebuild               Rebuild a Delta-to-Iceberg or Iceberg-to-Delta mirror
   --dry-run               Validate and report planned changes in a read-only preview
+  --hudi-instant <id>     Sync the exact source instant from a Hudi preview
   --delta-version <n>     Match an exact Delta version in either sync direction
   --pin <file>            Reopen the publication saved by match --json
   --json                  Print the result as JSON
@@ -41,6 +42,7 @@ Example:
 
 const settings = {
   'delta-version': { type: 'string' },
+  'hudi-instant': { type: 'string' },
   pin: { type: 'string' },
   target: { type: 'string' },
   rest: { type: 'string' },
@@ -70,6 +72,7 @@ const commands: Readonly<Record<string, (source: string, values: Values) => Prom
     const target = await icebergTarget(values);
     return syncHudiToIceberg(await hudiTable(source), {
       dryRun: values['dry-run'],
+      ...(values['hudi-instant'] !== undefined && { sourceInstant: values['hudi-instant'] }),
       signal: interrupt.signal,
       ...(target !== undefined && { target }),
     });
@@ -200,6 +203,9 @@ async function main(args: readonly string[]): Promise<string> {
     return `${await packageVersion()}\n`;
   }
   const [command = '', source, ...others] = positionals;
+  if (values['hudi-instant'] !== undefined && command !== 'hudi-to-iceberg') {
+    throw new XTableError('INVALID_ARGUMENT', '--hudi-instant belongs to hudi-to-iceberg');
+  }
   if (command === 'match') {
     if (source === undefined || others.length !== 1 || others[0] === undefined) {
       throw new XTableError('INVALID_ARGUMENT', 'Pass a Delta table and an Iceberg table to match');

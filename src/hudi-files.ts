@@ -15,7 +15,11 @@ import { ColumnIndex } from './parquet/column-index.js';
 import { readFooter, type RangeReader } from './parquet/footer.js';
 import { checkReadable } from './delta-to-iceberg/readable.js';
 
-export async function openHudi(source: string | HudiStorageReader, signal: AbortSignal | undefined) {
+export async function openHudi(
+  source: string | HudiStorageReader,
+  signal: AbortSignal | undefined,
+  sourceInstant?: string,
+) {
   const hudi = await import('hudi-typescript').catch((cause: unknown) => {
     if (
       cause instanceof Error &&
@@ -31,7 +35,11 @@ export async function openHudi(source: string | HudiStorageReader, signal: Abort
     }
     throw cause;
   });
-  const table = await hudi.openTable(source, signal ? { signal } : {}).catch((cause: unknown) => {
+  const options = { ...(signal && { signal }), ...(sourceInstant !== undefined && { asOf: sourceInstant }) };
+  const table = await hudi.openTable(source, options).catch((cause: unknown) => {
+    if (sourceInstant !== undefined && hudi.getHudiErrorCode(cause) === 'SNAPSHOT_UNAVAILABLE') {
+      throw new XTableError('VERSION_UNAVAILABLE', 'Unavailable Hudi instant: ' + sourceInstant, { cause });
+    }
     if (hudi.getHudiErrorCode(cause) === 'TABLE_NOT_FOUND') {
       throw new XTableError(
         'TABLE_NOT_FOUND',
@@ -41,6 +49,11 @@ export async function openHudi(source: string | HudiStorageReader, signal: Abort
     }
     throw cause;
   });
+  // Hudi's asOf selects the latest commit at or before the requested time.
+  // A preview receipt identifies one exact commit, including between retries.
+  if (sourceInstant !== undefined && table.instant !== sourceInstant) {
+    throw new XTableError('VERSION_UNAVAILABLE', 'Unavailable Hudi instant: ' + sourceInstant);
+  }
   const props = table.properties;
   if (
     table.type !== 'copy-on-write' ||
@@ -121,8 +134,14 @@ async function inspectFile(
       return bytes;
     };
     const footer = await readFooter(shared, size, path);
+    const before = live.get(location);
+    if (before && (before.fileSize !== BigInt(size) || before.recordCount !== footer.rows)) {
+      throw new XTableError('UNREADABLE_FILE', 'Hudi changed a data file in place: ' + location);
+    }
     const partition =
-      live.get(location)?.partition ?? (await readPartition({ size, read: shared }, path, keys, signal));
+      footer.rows === 0n
+        ? {}
+        : (before?.partition ?? (await readPartition({ size, read: shared }, path, keys, signal)));
     return { location, size, footer, partition };
   }
   if (typeof source !== 'string') {
@@ -210,7 +229,9 @@ export async function hudiFiles(
   for (const { columns } of files) {
     mapping = ignoreOtherColumns(mapping, columns);
   }
-  const data = files.map((item) => item.file);
+  // Copy-on-Write can replace a deleted partition with a zero-row base file.
+  // Its footer still needs validation, but it contributes no values to Iceberg.
+  const data = files.map((item) => item.file).filter((file) => file.recordCount > 0n);
   return {
     mapping: JSON.stringify(mapping),
     files: data,

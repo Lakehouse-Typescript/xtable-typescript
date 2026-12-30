@@ -51,6 +51,23 @@ an interruption, repeat the sync to pick up the latest completed Hudi write.
 When moving a mirror, choose an empty target so the metadata points to the
 new directory.
 
+## Publish the previewed commit
+
+Pass the preview's `sourceInstant` back to publish the same completed Hudi commit.
+This keeps the selection stable when another writer finishes during review.
+
+```ts
+const plan = await syncHudiToIceberg(path, { dryRun: true });
+if (plan.sourceInstant !== undefined) {
+  await syncHudiToIceberg(path, { sourceInstant: plan.sourceInstant });
+}
+```
+
+The CLI accepts the same string of digits through `--hudi-instant`. Retain the
+commit and its data files through publication. An unavailable instant returns
+`VERSION_UNAVAILABLE`. Use a separate `target` for an older view when the active
+mirror has already moved ahead. Omit `sourceInstant` to refresh to the latest commit.
+
 ## Publish to an Iceberg catalog
 
 For a local Hudi table, pass a SQLite, PostgreSQL or REST catalog and
@@ -113,6 +130,10 @@ on the current Hudi table, then sync again. Existing names, tags and settings
 keep their IDs. Earlier customer records read with a null city.
 
 ## Preserve identity partitions
+
+A delete can leave a zero-row Hudi base file. XTable validates its footer and
+publishes the files containing rows. The mirror keeps its partition layout
+when a city loses its last record and when later writes bring it back.
 
 A new mirror uses Iceberg identity partitions for compatible Hudi keys in
 their original order. Iceberg can then skip files when a query filters on a

@@ -22,7 +22,7 @@ try {
 | --- | --- | --- |
 | `INVALID_ARGUMENT` | An option or location needs a different value | Check the option named in the message and preview the sync with `dryRun: true` |
 | `TABLE_NOT_FOUND` | The source table must exist at the selected location | Verify the table path or the catalog and table name |
-| `VERSION_UNAVAILABLE` | The requested pair is outside the published or retained history | Choose a retained [mirror pair](mirror-pairs.md) or sync a new one |
+| `VERSION_UNAVAILABLE` | The selected version requires retained history | Choose a retained [mirror pair](mirror-pairs.md) or [Hudi commit](hudi-to-iceberg.md#publish-the-previewed-commit) |
 | `UNSUPPORTED_FEATURE` | The sync needs a compatible type, format version or catalog operation | Check the feature named in the message. For catalog replacements, a fresh target can use the requested layout |
 | `UNREADABLE_FILE` | The two formats would read a column of a file differently | Rewrite the file that the message names, for example with OPTIMIZE |
 | `CORRUPT_DATA` | Metadata or a deletion vector is damaged | Restore the table to an earlier version |

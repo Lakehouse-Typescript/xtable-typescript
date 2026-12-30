@@ -30,6 +30,8 @@ import type {
 } from './types.js';
 
 export interface HudiToIcebergOptions extends Omit<SyncOptions, 'rebuild'> {
+  /** Publish exactly this completed Hudi instant, such as the sourceInstant of a preview. */
+  readonly sourceInstant?: string;
   /** A catalog table or directory. Defaults to _iceberg inside a local Hudi table. */
   readonly target?: IcebergLocation;
 }
@@ -172,6 +174,15 @@ async function checkLocalTarget(
   }
 }
 
+function checkedOptions(options: HudiToIcebergOptions) {
+  const checked = checkSyncOptions(options);
+  const { sourceInstant } = checked;
+  if (sourceInstant !== undefined && (typeof sourceInstant !== 'string' || !/^\d+$/u.test(sourceInstant))) {
+    throw new XTableError('INVALID_ARGUMENT', 'sourceInstant must be a Hudi commit instant in digits');
+  }
+  return checked;
+}
+
 /** Expose a Hudi Copy-on-Write snapshot through Iceberg v2 metadata. */
 export function syncHudiToIceberg(
   source: HudiLocation,
@@ -189,13 +200,13 @@ export async function syncHudiToIceberg(
   source: HudiLocation,
   options: HudiToIcebergOptions = {},
 ): Promise<HudiToIcebergResult | HudiToIcebergPreview> {
-  const { concurrency, signal, dryRun = false } = checkSyncOptions(options);
+  const { concurrency, signal, dryRun = false, sourceInstant, target: requested } = checkedOptions(options);
   const root = hudiRoot(source);
-  const target = targetFor(root, options.target);
+  const target = targetFor(root, requested);
   const store = icebergStore(target);
   const details = await retryConflicts<HudiToIcebergDetails>(signal, async () => {
     let mirror = await store.load(signal);
-    const table = await openHudi(root, signal);
+    const table = await openHudi(root, signal, sourceInstant);
     const directory = typeof root === 'string' ? await realpath(root) : root;
     const id =
       typeof directory === 'string' ? localLocation(directory) : directory.location.replace(/\/+$/, '');
@@ -218,17 +229,7 @@ export async function syncHudiToIceberg(
       concurrency,
       signal,
     );
-    const added = files.filter((file) => {
-      const before = live.get(file.path);
-      if (!before) {
-        return true;
-      }
-      if (before.fileSize !== file.fileSize || before.recordCount !== file.recordCount) {
-        throw new XTableError('UNREADABLE_FILE', 'Hudi changed a data file in place: ' + file.path);
-      }
-      live.delete(file.path);
-      return false;
-    });
+    const added = files.filter((file) => !live.delete(file.path));
     const removed = [...live.keys()];
     const props = mirror?.properties();
     const changed =

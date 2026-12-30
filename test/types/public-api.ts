@@ -77,6 +77,11 @@ await syncHudiToIceberg(new HudiS3Storage('s3://lake/sales/orders'), {
   signal,
 });
 const hudiPlan: HudiToIcebergPreview = await syncHudiToIceberg('/lake/hudi', { dryRun: true });
+if (hudiPlan.sourceInstant !== undefined) {
+  await syncHudiToIceberg('/lake/hudi', { sourceInstant: hudiPlan.sourceInstant });
+}
+// @ts-expect-error A Hudi instant is an exact string of digits.
+await syncHudiToIceberg('/lake/hudi', { sourceInstant: 123 });
 if (hudiPlan.targetState === 'existing') {
   hudiPlan.metadataLocation.toUpperCase();
 } else {
