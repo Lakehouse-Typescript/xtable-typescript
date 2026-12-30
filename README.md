@@ -2,7 +2,7 @@
 
 Let two table formats share the same Parquet files. XTable writes the metadata for an Iceberg mirror of a Delta Lake or Apache Hudi Copy-on-Write table. It can also create a Delta Lake mirror of an Iceberg table.
 
-Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 [![CI](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml)
 
@@ -63,5 +63,11 @@ Choose a direction and run the [CLI](docs/command-line.md) after each source com
 Hudi mirrors [preserve compatible identity partitions](docs/hudi-to-iceberg.md#preserve-identity-partitions) and follow upserts, deletes and nullable column additions. Use the [TypeScript API](docs/hudi-to-iceberg.md#publish-to-an-iceberg-catalog) to publish Hudi tables from a local directory or object storage to an Iceberg catalog.
 
 [Delta to Iceberg](docs/delta-to-iceberg.md) · [Hudi to Iceberg](docs/hudi-to-iceberg.md) · [Iceberg to Delta](docs/iceberg-to-delta.md) · [Catalogs and storage](docs/catalogs-and-storage.md) · [Resume a sync](docs/usage.md#resume-an-interrupted-sync)
+
+## Command line
+
+Use `npx xtable --help` for options and `npx xtable --version` to check the installed version.
+
+For a Delta directory you keep on disk, run `npx xtable delta-to-iceberg ./orders --dry-run --json` to preview the sync. The [publication example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/publication-replay.md) reopens matching versions after a column rename.
 
 [Add Spark to the example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to filter the Delta rows before the sync.
