@@ -62,3 +62,33 @@ with a matching snapshot and layout, so properties may reflect later edits.
 Handle `VERSION_UNAVAILABLE` by choosing a retained publication or publishing
 a fresh one. Use [the error guide](errors.md) to distinguish a replacement
 table or independent write from expired history.
+
+## Compare the published rows
+
+Use `scanMirrorPair` to read the same columns from the two readers. Each
+stream starts on demand. The Delta stream converts calendar dates to epoch
+days and binary UUIDs to canonical text using the Iceberg schema, including
+inside structs, lists and maps. Ordinary strings and binary values keep their
+types. The original readers keep their native representations.
+
+```ts
+import { openMirrorPair, scanMirrorPair } from 'xtable-typescript';
+import { diffUnordered } from 'lakediff';
+
+const pair = await openMirrorPair({ delta: '/lake/orders', iceberg: '/lake/orders/_iceberg' });
+const scans = scanMirrorPair(pair, { columns: ['id', 'day', 'amount'] });
+const report = await diffUnordered(scans.delta, scans.iceberg, {
+  keys: ['id'], numericMode: 'float64', runRows: 8192,
+});
+console.log(scans.pin, report.equal, report.matched, report.samples);
+```
+
+Include each key in the top-level projection. Omit `columns` for the full
+row. For cancellation, pass the same `signal` to both calls. The comparison
+counts every duplicate and uses temporary sorted runs when needed. Set
+`maxGroupRows` to the largest expected number of rows per key on either side.
+
+Run [the comparison example](compare.mjs) with `xtable-typescript`,
+`delta-typescript`, `iceberg-typescript` and `lakediff` installed together.
+It compares two retained publications across a delete, including a repeated
+64-bit key, a pre-epoch date, exact decimal amounts and a floating-point NaN.

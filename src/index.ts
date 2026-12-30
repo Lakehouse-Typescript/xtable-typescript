@@ -1,3 +1,4 @@
+export { scanMirrorPair, type MirrorRows, type MirrorScanOptions } from './mirror-rows.js';
 export { openMirrorPair } from './mirror-pair.js';
 export type { MirrorPair, MirrorPin, OpenMirrorPairOptions } from './mirror-pair.js';
 export { syncHudiToIceberg } from './hudi-to-iceberg.js';

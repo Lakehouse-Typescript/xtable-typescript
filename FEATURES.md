@@ -8,6 +8,7 @@
 - Read a Delta table through Iceberg or an Iceberg table through Delta by writing companion metadata.
 - Keep the Parquet files in place and carry over column changes, partition information and file statistics.
 - [Reopen a published Delta and Iceberg pair](docs/mirror-pairs.md) by Delta version or saved JSON receipt.
+- [Compare the published rows](docs/mirror-pairs.md#compare-the-published-rows) with projected, date-aware scans and duplicate counts.
 
 ## Preserve row deletes
 
