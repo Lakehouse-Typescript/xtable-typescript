@@ -61,6 +61,24 @@ async function fromDelta(path, formatVersion) {
   console.log(`PyIceberg verified v${formatVersion} across interrupted rebuild and incremental sync`);
 }
 
+async function largePositionDeletes(path) {
+  const args = ['delta-to-iceberg', path, '--format-version', '2'];
+  const rows = numbers(0, 70_000);
+  const table = await (await newDelta(path)).append(rows, { maxRowsPerFile: rows.length });
+  assert.equal(sync(args).filesAdded, 1);
+  const keep = new Set([0n, 65_536n, 65_538n, 69_999n]);
+  await table.delete({ where: (row) => !keep.has(row.id) });
+  assert.equal(sync(args).deletesUpdated, 1);
+  check(
+    'iceberg',
+    path,
+    2,
+    rows.filter((row) => keep.has(row.id)),
+    2,
+  );
+  console.log('PyIceberg verified v2 position deletes across Parquet row groups');
+}
+
 async function fromIceberg(path, formatVersion) {
   const args = ['iceberg-to-delta', path];
   let table = await (await newIceberg(path, { formatVersion })).append(initial);
@@ -160,6 +178,7 @@ try {
     await fromDelta(join(root, `delta-v${version}`), version);
     await fromIceberg(join(root, `iceberg-v${version}`), version);
   }
+  await largePositionDeletes(join(root, 'large-position-deletes'));
   await fromHudi(join(root, 'hudi'));
   await nestedHudi(join(root, 'nested'));
 } finally {

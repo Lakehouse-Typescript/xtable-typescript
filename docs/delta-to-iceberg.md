@@ -28,6 +28,12 @@ Iceberg v2. A later sync with `formatVersion: 3` upgrades the table in place,
 and a local rebuild with `formatVersion: 2` creates a v2 mirror.
 For a catalog table, choose a fresh target to move from v3 to v2.
 
+For version 2, XTable writes one Parquet delete file per affected data file.
+It encodes up to 65,536 positions at a time in each concurrent write. Local
+storage and adapters with staged writes receive the encoded groups as they
+are ready. Whole-file adapters buffer the encoded file until the final write.
+Lower `concurrency` to reduce the number of files being encoded at once.
+
 When a Delta RESTORE brings deleted rows back in version 3, the sync adds the
 data file again. It uses two snapshots for this, and the first one has the
 summary `xtable.partial`.

@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { FileContent } from 'iceberg-typescript/manifests';
-import { encodeParquet } from 'iceberg-typescript/parquet';
 import { encodePuffin } from 'iceberg-typescript/puffin';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import type { DeleteFileDescriptor } from 'iceberg-typescript/table';
 import { mapConcurrent } from '../concurrency.js';
+import { checkPositions, type DeletedRows } from '../deletion-vectors.js';
 import { defined } from '../errors.js';
-import { positionDeleteSchema } from '../iceberg-schema.js';
 import { joinLocation } from '../locations.js';
 import type { FilePlan, PreparedFiles, DeletePlan } from './files.js';
-import { bitmap, checkPositions, type DeletedRows } from '../deletion-vectors.js';
+import { writePositionFile } from './positions.js';
 
 /** Files that this package adds to the data folder of a table start with this name. */
 export const deleteFilePrefix = 'xtable-';
@@ -81,18 +80,13 @@ async function writePositions(
   { path: dataFile, partition, specId, rows }: FileDeletes,
   { io, folder, signal }: DeleteWriter,
 ): Promise<DeleteFileDescriptor> {
-  const positions = Array.from(bitmap(rows).positions(), (position) => ({
-    file_path: dataFile,
-    pos: position,
-  }));
-  const bytes = encodeParquet(positionDeleteSchema, positions, {}, true);
   const path = deleteLocation(folder, 'deletes.parquet');
-  await io.write(path, bytes, signal);
+  const fileSize = await writePositionFile(io, path, dataFile, rows, signal);
   return {
     content: FileContent.PositionDeletes,
     format: 'PARQUET',
     path,
-    fileSize: bytes.length,
+    fileSize,
     recordCount: rows.count,
     referencedDataFile: dataFile,
     partition: { ...partition },

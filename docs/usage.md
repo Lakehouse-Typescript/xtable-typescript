@@ -174,6 +174,12 @@ npm run build
 node scripts/bench-position-deletes.mjs
 ```
 
+To measure the Delta-to-Iceberg v2 writer, run
+`node scripts/bench-write-positions.mjs` after building. It writes one million
+regularly spaced deletes, then one million with varying gaps. Each case runs
+in a fresh process with a prebuilt deletion vector and reports the median of
+five writes after one warmup, peak process memory and Parquet file size.
+
 ### Trace column names across schema changes
 
 The mapping fixtures keep a dropped column’s name until another column uses
