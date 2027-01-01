@@ -4,18 +4,19 @@ import { isRecord } from './json.js';
 import type { MirrorPair, MirrorPin } from './mirror-pair.js';
 import { parseDateDays } from './values.js';
 
-export interface MirrorScanOptions {
+export interface MirrorScanOptions<Column extends string = string> {
   /** Top-level fields, including the key columns used for comparison. */
-  readonly columns?: readonly string[];
+  readonly columns?: readonly Column[];
   readonly signal?: AbortSignal;
 }
 
-type Row = Record<string, unknown>;
+export type MirrorRow<Column extends string = string> = Record<Column, unknown>;
+type Row = MirrorRow;
 
-export interface MirrorRows {
+export interface MirrorRows<R extends Row = Row> {
   readonly pin: MirrorPin;
-  readonly delta: AsyncIterable<Row>;
-  readonly iceberg: AsyncIterable<Row>;
+  readonly delta: AsyncIterable<R>;
+  readonly iceberg: AsyncIterable<R>;
 }
 
 type Convert = (value: unknown) => unknown;
@@ -107,7 +108,25 @@ function struct(fields: readonly IcebergField[]): ((value: unknown) => Row) | un
   };
 }
 
+// A name chosen at runtime contributes one field from the possible names.
+type FixedName<Name extends string, All = Name> = Name extends unknown
+  ? [All] extends [Name]
+    ? Name
+    : never
+  : never;
+type FixedNames<C extends readonly string[]> = number extends C['length']
+  ? never
+  : { [I in keyof C]: FixedName<C[I]> }[number];
+type ProjectedRow<C extends readonly string[]> = C extends readonly string[]
+  ? MirrorRow<FixedNames<C>> & Partial<MirrorRow<C[number]>>
+  : never;
+
 /** Scan the same publication in both formats, using Iceberg's date and UUID representations. */
+export function scanMirrorPair<const C extends readonly string[]>(
+  pair: MirrorPair,
+  options: MirrorScanOptions & { readonly columns: C },
+): MirrorRows<ProjectedRow<C>>;
+export function scanMirrorPair(pair: MirrorPair, options?: MirrorScanOptions): MirrorRows;
 export function scanMirrorPair(pair: MirrorPair, options: MirrorScanOptions = {}): MirrorRows {
   const { signal } = options;
   signal?.throwIfAborted();

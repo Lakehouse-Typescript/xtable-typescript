@@ -1,4 +1,5 @@
-export { scanMirrorPair, type MirrorRows, type MirrorScanOptions } from './mirror-rows.js';
+export { scanMirrorPair, type MirrorRow, type MirrorRows, type MirrorScanOptions } from './mirror-rows.js';
+export type { IcebergPreviewState } from './iceberg-preview.js';
 export { openMirrorPair } from './mirror-pair.js';
 export type { MirrorPair, MirrorPin, OpenMirrorPairOptions } from './mirror-pair.js';
 export { syncHudiToIceberg } from './hudi-to-iceberg.js';
@@ -15,7 +16,12 @@ export type {
   IcebergToDeltaPreview,
   IcebergToDeltaResult,
 } from './iceberg-to-delta/sync.js';
-export type { IcebergCatalog } from './iceberg-store.js';
+export type {
+  IcebergCatalog,
+  RestStoreCatalog,
+  SqlStoreCatalog,
+  SqlStoreTransaction,
+} from './iceberg-store.js';
 export type {
   DeltaLocation,
   DeltaStorageLocation,

@@ -1,5 +1,4 @@
 import { getIcebergErrorCode } from 'iceberg-typescript';
-import type { SQLiteCatalog } from 'iceberg-typescript/catalog-sql';
 import type { PartitionSpec, SchemaInput } from 'iceberg-typescript/metadata';
 import type {
   Catalog,
@@ -24,12 +23,27 @@ import type { IcebergLocation } from './types.js';
  */
 export const icebergFolder = '_iceberg';
 
-type RestStoreCatalog = Pick<RestCatalog, 'loadTable' | 'registerTable' | 'transaction' | 'expireSnapshots'> &
+export type RestStoreCatalog = Pick<
+  RestCatalog,
+  'loadTable' | 'registerTable' | 'transaction' | 'expireSnapshots'
+> &
   Partial<Pick<RestCatalog, 'createTable' | 'dropTable' | 'createTransaction' | 'replaceTransaction'>>;
-type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable'> &
+
+/** SQL catalogs publish a complete mirror through one local table transaction. */
+export type SqlStoreTransaction = (
+  identifier: TableIdentifier,
+  schema: SchemaInput,
+  work: (transaction: LocalTransaction) => Promise<void>,
+  options: Omit<TableDefinition, 'schema'>,
+  writeOptions: { signal?: AbortSignal },
+) => Promise<LocalTable>;
+
+export type SqlStoreCatalog = Pick<Catalog<LocalTable>, 'loadTable'> &
   Partial<Pick<Catalog<LocalTable>, 'createTable' | 'dropTable'>> &
-  RegisterableCatalog<LocalTable> &
-  Partial<Pick<SQLiteCatalog, 'createTransaction' | 'replaceTransaction'>>;
+  RegisterableCatalog<LocalTable> & {
+    createTransaction?: SqlStoreTransaction;
+    replaceTransaction?: SqlStoreTransaction;
+  };
 
 /** `RestCatalog`, `SQLiteCatalog` or `PostgreSQLCatalog` from `iceberg-typescript`. */
 export type IcebergCatalog = RestStoreCatalog | SqlStoreCatalog;

@@ -7,6 +7,7 @@ import { localFileIO } from 'iceberg-typescript/storage';
 import {
   getXTableErrorCode,
   openMirrorPair,
+  scanMirrorPair,
   syncHudiToIceberg,
   syncDeltaToIceberg,
   syncIcebergToDelta,
@@ -16,6 +17,8 @@ import type {
   HudiToIcebergResult,
   DeltaToIcebergResult,
   IcebergToDeltaResult,
+  RestStoreCatalog,
+  SqlStoreCatalog,
   XTableErrorCode,
 } from '../../src/index.js';
 
@@ -23,6 +26,8 @@ const rest = await RestCatalog.connect('http://localhost:8181', { fileIO: () => 
 const sql = await SQLiteCatalog.open('catalog.db', { name: 'lake', warehouse: '/lake' });
 const table = { namespace: ['sales'], name: 'orders' };
 declare const postgres: PostgreSQLCatalog;
+export const sqlAdapters: SqlStoreCatalog[] = [sql, postgres];
+export const restAdapter: RestStoreCatalog = rest;
 await syncDeltaToIceberg('/lake/orders', { target: { catalog: postgres, table }, rebuild: true });
 const storage = new S3Storage({ bucket: 'lake', prefix: 'orders' });
 const signal = AbortSignal.timeout(60_000);
@@ -97,6 +102,31 @@ const readers = {
   iceberg: { catalog: rest, table, io: localFileIO },
 };
 const pair = await openMirrorPair({ ...readers, deltaVersion: 0n, signal });
+const rows = scanMirrorPair(pair, { columns: ['id', 'amount'] });
+for await (const row of rows.delta) {
+  void row.amount;
+  // @ts-expect-error The scan projects only id and amount.
+  void row.description;
+}
+for await (const row of rows.iceberg) {
+  void row.id;
+  // @ts-expect-error Both readers share the projection.
+  void row.description;
+}
+declare const field: 'day' | 'amount';
+const mixed = scanMirrorPair(pair, { columns: ['id', field] });
+for await (const row of mixed.delta) {
+  const key: { id: unknown } = row;
+  // @ts-expect-error The selected field may be day.
+  const price: { amount: unknown } = row;
+  void [key, price];
+}
+declare const selection: readonly ['day'] | readonly ['amount'];
+for await (const row of scanMirrorPair(pair, { columns: selection }).iceberg) {
+  // @ts-expect-error The selected tuple contains one field.
+  const both: { day: unknown; amount: unknown } = row;
+  void both;
+}
 const replay = await openMirrorPair({ ...readers, pin: pair.pin });
 export const ids: [string, string | null, number] = [
   replay.pin.deltaVersion,

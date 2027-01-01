@@ -2,7 +2,7 @@
 
 Let two table formats share the same Parquet files. XTable writes the metadata for an Iceberg mirror of a Delta Lake or Apache Hudi Copy-on-Write table. It can also create a Delta Lake mirror of an Iceberg table.
 
-Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`xtable-typescript` on npm](https://www.npmjs.com/package/xtable-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/xtable-typescript/blob/main/FEATURES.md) · [Sync and metadata guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 [![CI](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/xtable-typescript/actions/workflows/ci.yml)
 
@@ -71,3 +71,15 @@ Use `npx xtable --help` for options and `npx xtable --version` to check the inst
 For a Delta directory you keep on disk, run `npx xtable delta-to-iceberg ./orders --dry-run --json` to preview the sync. The [publication example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/publication-replay.md) reopens matching versions after a column rename.
 
 [Add Spark to the example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to filter the Delta rows before the sync.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `xtable` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/xtable" --version
+```

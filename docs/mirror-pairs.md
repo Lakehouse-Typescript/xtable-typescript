@@ -83,9 +83,11 @@ const report = await diffUnordered(scans.delta, scans.iceberg, {
 console.log(scans.pin, report.equal, report.matched, report.samples);
 ```
 
-Include each key in the top-level projection. Omit `columns` for the full
-row. For cancellation, pass the same `signal` to both calls. The comparison
-counts every duplicate and uses temporary sorted runs when needed. Set
+Include each key in the top-level projection. TypeScript infers the selected
+field names on both streams. For a reusable projection, declare the column
+list `as const`. Omit `columns` for the full row. For cancellation, pass the
+same `signal` to both calls. The comparison counts every duplicate and uses
+temporary sorted runs when needed. Set
 `maxGroupRows` to the largest expected number of rows per key on either side.
 
 Run [the comparison example](compare.mjs) with `xtable-typescript`,
