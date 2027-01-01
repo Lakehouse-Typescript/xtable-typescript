@@ -64,8 +64,8 @@ if (plan.sourceInstant !== undefined) {
 ```
 
 The CLI accepts the same string of digits through `--hudi-instant`. Retain the
-commit and its data files through publication. An unavailable instant returns
-`VERSION_UNAVAILABLE`. Use a separate `target` for an older view when the active
+commit and its data files through publication. Choose an instant in the retained history.
+The sync reports `VERSION_UNAVAILABLE` for an inaccessible instant. Use a separate `target` for an older view when the active
 mirror has already moved ahead. Omit `sourceInstant` to refresh to the latest commit.
 
 ## Publish to an Iceberg catalog

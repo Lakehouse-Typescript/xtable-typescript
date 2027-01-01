@@ -42,11 +42,11 @@ summary `xtable.partial`.
 
 Columns keep their field IDs through every change. Tables with column mapping
 use the IDs of Delta. A name mapping in the table properties covers data files
-that carry no field IDs.
+that identify fields by name.
 
 Tables with column mapping and list or map columns need the IDs of the list and
 map entries in their Parquet files. Rewrite such a table with a writer that
-stores them, or without column mapping, to sync it.
+stores them, or switch to a layout with column mapping turned off before syncing.
 
 Delta files can carry extra physical columns. For name-based tables the
 mirror reserves their field IDs, so a new column starts with nulls in
@@ -58,9 +58,9 @@ A compatible layout keeps the original Parquet data in place.
 
 ## Partitions
 
-Partition columns become identity partitions. Partition times such as
-`2024-01-02 03:04:05` have no time zone, and the sync reads them as UTC and adds
-a warning.
+Partition columns become identity partitions. For partition times with an implicit
+time zone, such as `2024-01-02 03:04:05`, the sync uses UTC and includes
+a warning about that choice.
 
 XTable preserves the full range of signed day counts and microsecond timestamps
 in identity partitions, including expanded years.

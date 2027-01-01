@@ -52,17 +52,18 @@ The Delta table starts with the simplest layout and uses column mapping when
 renamed or re-added columns need it. Delta readers then need reader version 2,
 or 3 for tables with deletion vectors.
 
-Delta has no `time`, `timestamp_ns`, `geometry` or `geography` type, and its
-column names ignore case. Use other types and names for tables that you sync.
+Before syncing, convert `time`, `timestamp_ns`, `geometry` and `geography`
+columns to types that Delta can represent. Choose column names that remain
+distinct when compared case-insensitively.
 After adding a column with an initial default to an Iceberg table, compact the
 older files once, so that they hold the default value.
 
 ## Partitions
 
 Identity partition columns become Delta partition columns when every live file
-has a value or null for them. Tables with other transforms, such as `day` or
-`bucket`, become tables without partition columns, and file statistics take
-over the pruning.
+has a value or null for them. For other transforms, such as `day` or
+`bucket`, XTable creates an unpartitioned Delta table and uses file
+statistics for pruning.
 
 For dates in years 0001 through 9999, Delta can read the identity partition
 directly. If any file uses a date outside this range, XTable keeps that column
@@ -76,7 +77,7 @@ expiry, so that the Delta table points to the new files.
 
 The first sync after upgrading checks earlier file statistics and physical
 column names. Preview this check with `dryRun: true`. A field added under a
-previously used name reads as null in earlier files that lack its field ID.
+previously used name reads as null in files written before its field ID existed.
 The sync chooses a physical name distinct from both live and dropped columns.
 
 When a file returns between syncs, the sync checks its manifest row count

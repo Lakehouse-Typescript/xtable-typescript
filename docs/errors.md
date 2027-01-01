@@ -43,7 +43,7 @@ A sync that succeeds can add `warnings` to its result:
 
 - Files with INT96 timestamps. Spark reads them, and some other Iceberg readers
   ask for the newer timestamp types.
-- Partition times that name no time zone, which are read as UTC.
+- Partition times with an implicit time zone, which use UTC.
 - Partition columns of type `double` or `float`, which PyIceberg reads with less
   precision.
 - Data files outside of the Delta table, which Delta reads by absolute path.

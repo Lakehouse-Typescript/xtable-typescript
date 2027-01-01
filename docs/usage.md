@@ -1,4 +1,6 @@
-# XTable TypeScript — Sync and metadata guide
+# XTable TypeScript sync and metadata guide
+
+<a id="xtable-typescript--sync-and-metadata-guide"></a>
 
 [Project and setup](../README.md)
 
