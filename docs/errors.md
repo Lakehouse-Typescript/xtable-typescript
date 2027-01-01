@@ -1,5 +1,7 @@
 # Errors and warnings
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Use the stable `code` of an `XTableError` to decide how to recover.
 For example, preview a replacement after a change to the target.
 

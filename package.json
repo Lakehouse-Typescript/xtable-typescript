@@ -54,6 +54,8 @@
     "LICENSE"
   ],
   "scripts": {
+    "demo": "npm run build && node examples/quickstart.mjs",
+    "cli": "node dist/cli.js",
     "prebuild": "node scripts/clean-dist.mjs",
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",

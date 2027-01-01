@@ -1,5 +1,7 @@
 # Command line
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 ```text
 xtable delta-to-iceberg <delta table> [options]
 xtable hudi-to-iceberg <Copy-on-Write table> [options]

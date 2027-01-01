@@ -1,5 +1,9 @@
 # Iceberg to Delta
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Row deletes](#row-deletes) · [Columns](#columns) · [Partitions](#partitions) · [Table maintenance](#table-maintenance) · [Another folder for the Delta log](#another-folder-for-the-delta-log)
+
 ```ts
 import { syncIcebergToDelta } from 'xtable-typescript';
 

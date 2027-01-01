@@ -1,5 +1,7 @@
 # Catalogs and object storage
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Pass a table of a catalog wherever a sync takes an Iceberg table. The REST, SQL
 and other catalogs of
 [iceberg-typescript](https://www.npmjs.com/package/iceberg-typescript) work.

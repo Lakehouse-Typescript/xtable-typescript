@@ -33,8 +33,8 @@ Options:
   --delta-version <n>     Match an exact Delta version in either sync direction
   --pin <file>            Reopen the publication saved by match --json
   --json                  Print the result as JSON
-  --version               Print the version
-  -h, --help              Print this help
+  --version               Print the installed version
+  -h, --help              Show this help
 
 Example:
   ${cliName} delta-to-iceberg ./orders --dry-run --json

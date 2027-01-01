@@ -1,5 +1,7 @@
 # Read one publication through Delta and Iceberg
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 A sales report starts while a new order lands in Delta. The Iceberg mirror still
 shows yesterday’s close. Use `openMirrorPair` to read that close in both formats.
 The same call works when Iceberg owns the data and Delta is its mirror.

@@ -1,5 +1,9 @@
 # Delta to Iceberg
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Row deletes](#row-deletes) · [Schema changes](#schema-changes) · [Partitions](#partitions) · [Keep the tables in step](#keep-the-tables-in-step) · [Verify the mirror layout](#verify-the-mirror-layout) · [Verify a restored Delta table](#verify-a-restored-delta-table) · [Rebuild a local mirror](#rebuild-a-local-mirror)
+
 ```ts
 import { syncDeltaToIceberg } from 'xtable-typescript';
 

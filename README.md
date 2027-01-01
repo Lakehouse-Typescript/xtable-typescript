@@ -66,15 +66,30 @@ Hudi mirrors [preserve compatible identity partitions](docs/hudi-to-iceberg.md#p
 
 ## Command line
 
-Use `npx xtable --help` for options and `npx xtable --version` to check the installed version.
+Run `npx xtable --help` to see available options. Run `npx xtable --version` to check the installed version.
 
 For a Delta directory you keep on disk, run `npx xtable delta-to-iceberg ./orders --dry-run --json` to preview the sync. The [publication example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/publication-replay.md) reopens matching versions after a column rename.
 
 [Add Spark to the example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to filter the Delta rows before the sync.
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mjs). The first sync creates the mirror. The second reports `up-to-date`.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `xtable` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `xtable`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `xtable` from that project.
 
 ```sh
 npm install

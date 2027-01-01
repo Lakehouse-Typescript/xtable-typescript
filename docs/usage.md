@@ -1,5 +1,9 @@
 # XTable TypeScript sync and metadata guide
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Read a Hudi snapshot through Iceberg](#read-a-hudi-snapshot-through-iceberg) · [Sync an existing table](#sync-an-existing-table) · [Use the TypeScript API](#use-the-typescript-api) · [What a sync carries over](#what-a-sync-carries-over) · [Guides](#guides) · [Distinguish a preview from a completed sync](#distinguish-a-preview-from-a-completed-sync) · [Inspect the target before applying a preview](#inspect-the-target-before-applying-a-preview) · [Resume an interrupted sync](#resume-an-interrupted-sync) · [Check error types](#check-error-types) · [Development](#development)
+
 <a id="xtable-typescript--sync-and-metadata-guide"></a>
 
 [Project and setup](../README.md)

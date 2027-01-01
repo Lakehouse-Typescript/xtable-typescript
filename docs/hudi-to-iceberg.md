@@ -1,5 +1,9 @@
 # Read a Hudi Copy-on-Write table as Iceberg
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Try a sync](#try-a-sync) · [Plan a refresh](#plan-a-refresh) · [Publish the previewed commit](#publish-the-previewed-commit) · [Publish to an Iceberg catalog](#publish-to-an-iceberg-catalog) · [Choose a source](#choose-a-source) · [Preserve identity partitions](#preserve-identity-partitions) · [Add nullable columns](#add-nullable-columns) · [Retain the data files](#retain-the-data-files)
+
 XTable writes Iceberg v2 metadata for the live Parquet files of a Hudi
 snapshot. Hudi stays in charge of the files. Run the sync after each completed
 write and use the Iceberg table for reads.
