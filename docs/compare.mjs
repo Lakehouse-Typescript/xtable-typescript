@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTable } from 'delta-typescript';
-import { diffUnordered } from 'lakediff';
+import { diffUnordered } from 'lakeflow/diff';
 import { openMirrorPair, scanMirrorPair, syncDeltaToIceberg } from 'xtable-typescript';
 
 const delta = await mkdtemp(join(tmpdir(), 'mirror-orders-'));

@@ -75,7 +75,7 @@ types. The original readers keep their native representations.
 
 ```ts
 import { openMirrorPair, scanMirrorPair } from 'xtable-typescript';
-import { diffUnordered } from 'lakediff';
+import { diffUnordered } from 'lakeflow/diff';
 
 const pair = await openMirrorPair({ delta: '/lake/orders', iceberg: '/lake/orders/_iceberg' });
 const scans = scanMirrorPair(pair, { columns: ['id', 'day', 'amount'] });
@@ -93,6 +93,6 @@ temporary sorted runs when needed. Set
 `maxGroupRows` to the largest expected number of rows per key on either side.
 
 Run [the comparison example](compare.mjs) with `xtable-typescript`,
-`delta-typescript`, `iceberg-typescript` and `lakediff` installed together.
+`delta-typescript`, `iceberg-typescript` and `lakeflow` installed together.
 It compares two retained publications across a delete, including a repeated
 64-bit key, a pre-epoch date, exact decimal amounts and a floating-point NaN.
