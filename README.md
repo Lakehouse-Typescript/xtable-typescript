@@ -1,4 +1,4 @@
-# XTable TypeScript
+# XTable TypeScript - Sync table metadata across Iceberg, Delta Lake and Hudi
 
 Let two table formats share the same Parquet files. XTable writes the metadata for an Iceberg mirror of a Delta Lake or Apache Hudi Copy-on-Write table. It can also create a Delta Lake mirror of an Iceberg table.
 

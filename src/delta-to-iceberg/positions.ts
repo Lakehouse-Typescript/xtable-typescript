@@ -1,11 +1,7 @@
 import { scheduler } from 'node:timers/promises';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
-import {
-  type parquetTypes,
-  parquetWriteByte,
-  parquetWriteFile,
-  parquetWriteFragments,
-} from 'parquet-typescript/internal';
+import type { SchemaElement } from 'parquet-typescript/format';
+import { appendColumnFragments, ByteWriter, encodeColumnFragment, ParquetWriter } from 'parquet-typescript/write';
 import { bitmap, type DeletedRows } from '../deletion-vectors.js';
 import { defined, XTableError } from '../errors.js';
 import { positionDeleteSchema } from '../iceberg-schema.js';
@@ -19,7 +15,7 @@ const properties = {
 // The public Parquet stream writer assigns sequential IDs. Iceberg requires its
 // reserved IDs even when the delete file contains only these two columns.
 const [file, pos] = positionDeleteSchema.fields;
-const schema: parquetTypes.SchemaElement[] = [
+const schema: SchemaElement[] = [
   { name: 'table', num_children: 2 },
   {
     name: file.name,
@@ -40,7 +36,7 @@ function* groups(dataFile: string, rows: DeletedRows) {
   let count = 0;
   const encode = () => {
     paths.length = count;
-    return parquetWriteFragments.encodeColumnFragment({
+    return encodeColumnFragment({
       schema,
       properties,
       count,
@@ -71,8 +67,8 @@ export async function writePositionFile(
   signal?: AbortSignal,
 ): Promise<number> {
   signal?.throwIfAborted();
-  const bytes = new parquetWriteByte.ByteWriter();
-  const writer = new parquetWriteFile.ParquetWriter({ writer: bytes, schema, codec: 'SNAPPY' });
+  const bytes = new ByteWriter();
+  const writer = new ParquetWriter({ writer: bytes, schema, codec: 'SNAPPY' });
   const staged = rows.count > groupRows ? await io.createWriter?.(path, signal) : undefined;
   try {
     signal?.throwIfAborted();
@@ -80,7 +76,7 @@ export async function writePositionFile(
       const count = Number(fragment.group.num_rows);
       // Rebase page offsets to this file before draining the encoded bytes.
       defined(
-        parquetWriteFragments.appendColumnFragments(
+        appendColumnFragments(
           writer,
           [fragment],
           count,
